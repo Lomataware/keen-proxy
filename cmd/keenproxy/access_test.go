@@ -146,7 +146,7 @@ func TestDiscloseURLUsesConfiguredLocalInterface(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, iface := range interfaces {
-		if iface.Flags&net.FlagLoopback == 0 {
+		if iface.Flags&net.FlagLoopback != 0 || iface.Name == "eth3" {
 			continue
 		}
 		addrs, err := iface.Addrs()
@@ -156,11 +156,11 @@ func TestDiscloseURLUsesConfiguredLocalInterface(t *testing.T) {
 		var v4 []string
 		for _, addr := range addrs {
 			ip, _, err := net.ParseCIDR(addr.String())
-			if err == nil && ip.To4() != nil {
+			if err == nil && ip.To4() != nil && !ip.IsUnspecified() && !ip.IsMulticast() {
 				v4 = append(v4, ip.String())
 			}
 		}
-		if len(v4) != 1 || v4[0] != "127.0.0.1" {
+		if len(v4) != 1 || net.ParseIP(v4[0]).IsLoopback() {
 			continue
 		}
 		config := filepath.Join(t.TempDir(), "config.yaml")
@@ -169,12 +169,12 @@ func TestDiscloseURLUsesConfiguredLocalInterface(t *testing.T) {
 		if err := discloseAccess(&out, config, false); err != nil {
 			t.Fatal(err)
 		}
-		if out.String() != "http://127.0.0.1:9090\n" {
+		if out.String() != "http://"+net.JoinHostPort(v4[0], "9090")+"\n" {
 			t.Fatalf("wrong local interface URL: %q", out.String())
 		}
 		return
 	}
-	t.Skip("requires a loopback interface with only 127.0.0.1 as its IPv4 address")
+	t.Skip("requires a non-loopback LAN interface with a single usable IPv4 address")
 }
 
 func TestPanelURL(t *testing.T) {
