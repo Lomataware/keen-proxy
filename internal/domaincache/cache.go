@@ -26,6 +26,8 @@ type Record struct {
 	Error       string    `json:"error,omitempty"`
 	Source      string    `json:"source"`
 	Limited     bool      `json:"limited,omitempty"`
+	// HadAddresses describes the last successful answer even after pruning.
+	HadAddresses bool `json:"had_addresses,omitempty"`
 }
 
 // Cache synchronizes a bounded set of DNS observations using an injected clock.
@@ -116,6 +118,7 @@ func (c *Cache) Observe(name string, m *dns.Msg, source string) {
 		}
 		r.Addresses = append(r.Addresses, Address{IP: ip.String(), ExpiresAt: now.Add(time.Duration(life) * time.Second)})
 	}
+	r.HadAddresses = len(r.Addresses) > 0
 	sort.Slice(r.Addresses, func(i, j int) bool { return r.Addresses[i].IP < r.Addresses[j].IP })
 	c.mu.Lock()
 	defer c.mu.Unlock()

@@ -30,7 +30,7 @@ func TestObserveCNAMEExpiry(t *testing.T) {
 	}
 	c.SetError("www.example.com", "timeout")
 	now = now.Add(11 * time.Second)
-	if r = c.Snapshot(nil); len(r[0].Addresses) != 0 || r[0].Error != "timeout" {
+	if r = c.Snapshot(nil); len(r[0].Addresses) != 0 || !r[0].HadAddresses || r[0].Error != "timeout" {
 		t.Fatalf("%+v", r)
 	}
 }
@@ -39,8 +39,8 @@ func TestZeroTTLAndRefresh(t *testing.T) {
 	c := New(time.Now)
 	c.Observe("example.com", answer("example.com. 60 IN A 203.0.113.1"), "manual")
 	c.Observe("example.com", answer("example.com. 0 IN A 203.0.113.2"), "manual")
-	if len(c.Snapshot(nil)[0].Addresses) != 0 {
-		t.Fatal("zero TTL retained")
+	if r := c.Snapshot(nil)[0]; len(r.Addresses) != 0 || r.HadAddresses {
+		t.Fatalf("zero-TTL answer reported usable addresses: %+v", r)
 	}
 }
 

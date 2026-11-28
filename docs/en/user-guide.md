@@ -153,7 +153,7 @@ The entry editor shows which entire zones will match before you save the draft. 
 
 To move several domain or country groups together, select their checkboxes, choose a target in **Change route**, and review the preview. Groups hidden by a filter can still be selected. Choose **Save to draft**, then **Apply** when ready.
 
-Expand an entry to see its current DNS observations and expiration. A resolved address alone does not prove that application traffic followed the intended tunnel.
+Expand an entry to see its current DNS observations and expiration. When there are no current addresses, the details distinguish expired addresses from a DNS answer with no cacheable IPv4 addresses. KeenProxy schedules a background lookup before the cached addresses expire, without extending their DNS TTL. A resolved address alone does not prove that application traffic followed the intended tunnel.
 
 Use the on/off switches to pause an entire group or an individual domain/IP rule without removing its value. Country/category groups also have group and per-selector switches. Disabled items remain visible; the active/total counts distinguish saved rules from effective rules. Turning a group off preserves its children's individual states, so turning it on again does not re-enable rules you had paused separately.
 

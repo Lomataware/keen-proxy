@@ -210,8 +210,7 @@ func (d *Daemon) RefreshDomains(ctx context.Context, names []string, preview boo
 	return d.Domains(), nil
 }
 
-// runDomains flushes cache expiry each second and schedules nonoverlapping refresh
-// batches with a minimum retry interval.
+// runDomains flushes cache expiry each second and schedules nonoverlapping refresh batches.
 func (d *Daemon) runDomains(ctx context.Context) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
@@ -234,32 +233,25 @@ func (d *Daemon) runDomains(ctx context.Context) {
 			if cfg == nil {
 				return
 			}
-			names := refreshDomainNames(cfg, d.domainRecords(), time.Now())
-			existing := map[string]domaincache.Record{}
-			for _, r := range d.domainRecords() {
+			records := d.domainRecords()
+			now := time.Now()
+			names := refreshDomainNames(cfg, records, now)
+			existing := make(map[string]domaincache.Record, len(records))
+			for _, r := range records {
 				existing[r.Name] = r
-
 			}
 			due := []string{}
-			now := time.Now()
 			for _, name := range names {
-				r := existing[name]
-				if now.Sub(r.AttemptedAt) < 30*time.Second {
-					continue
-				}
-				fresh := false
-				for _, a := range r.Addresses {
-					if a.ExpiresAt.After(now.Add(5 * time.Second)) {
-						fresh = true
-						break
-					}
-				}
-				if !fresh {
+				if domainRefreshDue(existing[name], now) {
 					due = append(due, name)
 				}
-				if len(due) == 100 {
-					break
-				}
+			}
+			if len(due) > 100 {
+				// Short TTLs must not keep later names out of every batch.
+				sort.SliceStable(due, func(i, j int) bool {
+					return existing[due[i]].AttemptedAt.Before(existing[due[j]].AttemptedAt)
+				})
+				due = due[:100]
 			}
 			if len(due) > 0 {
 				_, _ = d.RefreshDomains(ctx, due, false)
@@ -267,6 +259,22 @@ func (d *Daemon) runDomains(ctx context.Context) {
 		}()
 	}
 }
+
+// Refresh ahead of the last expiry without asking immediately for short TTLs.
+// A failed or non-cacheable answer must wait before the next background retry.
+func domainRefreshDue(r domaincache.Record, now time.Time) bool {
+	if r.Error != "" || !r.HadAddresses {
+		return now.Sub(r.AttemptedAt) >= 30*time.Second
+	}
+	for _, a := range r.Addresses {
+		lead := min(5*time.Second, a.ExpiresAt.Sub(r.CheckedAt)/2)
+		if now.Before(a.ExpiresAt.Add(-lead)) {
+			return false
+		}
+	}
+	return true
+}
+
 func containsName(names []string, name string) bool {
 	for _, n := range names {
 		if strings.EqualFold(n, name) {

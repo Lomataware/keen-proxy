@@ -61,6 +61,63 @@ func TestDomainPreviewDoesNotPopulateActiveCache(t *testing.T) {
 	}
 }
 
+func TestShortDomainTTLRefreshesBeforeExpiry(t *testing.T) {
+	socket, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer socket.Close()
+	addr, err := dns.NewRR("cdn.test. 4 IN A 203.0.113.9")
+	if err != nil {
+		t.Fatal(err)
+	}
+	alias, err := dns.NewRR("short.test. 60 IN CNAME cdn.test.")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &dns.Server{PacketConn: socket, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {
+		resp := new(dns.Msg).SetReply(req)
+		if req.Question[0].Name == "short.test." {
+			resp.Answer = []dns.RR{alias, addr}
+		}
+		_ = w.WriteMsg(resp)
+	})}
+	go func() { _ = server.ActivateAndServe() }()
+
+	d := New(Options{RuleSetDir: t.TempDir()})
+	cfg := &model.Config{Groups: []model.Group{{Name: "test", Target: "direct", Entries: []string{"short.test", "empty.test"}}}}
+	cfg.DNS.Upstreams = []string{"udp://" + socket.LocalAddr().String()}
+	d.live.Store(cfg)
+	d.cfg = cfg
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	initial, err := d.RefreshDomains(ctx, []string{"short.test", "empty.test"}, false)
+	if err != nil || len(initial.Records) != 2 || len(initial.Records[0].Addresses) != 0 || len(initial.Records[1].Addresses) != 1 {
+		t.Fatalf("initial DNS records: %+v, %v", initial.Records, err)
+	}
+	before := initial.Records[1].Addresses[0].ExpiresAt
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	go d.runDomains(ctx)
+	for {
+		select {
+		case <-ctx.Done():
+			t.Fatal("four-second DNS answer was not refreshed before it expired")
+		case <-ticker.C:
+			records := d.Domains().Records
+			if !records[0].AttemptedAt.Equal(initial.Records[0].AttemptedAt) {
+				t.Fatal("empty answer retried before the retry interval")
+			}
+			if len(records[1].Addresses) == 0 || !time.Now().Before(before) {
+				t.Fatal("four-second DNS answer was not refreshed before it expired")
+			}
+			if records[1].Addresses[0].ExpiresAt.After(before) {
+				return
+			}
+		}
+	}
+}
+
 func TestRefreshStopsUnusedObservedNames(t *testing.T) {
 	now := time.Now()
 	cfg := &model.Config{Groups: []model.Group{{Entries: []string{"example.com"}}}}
