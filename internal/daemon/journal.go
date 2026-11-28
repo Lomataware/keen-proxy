@@ -3,7 +3,6 @@ package daemon
 import (
 	"context"
 	"fmt"
-	"net/netip"
 	"reflect"
 	"sort"
 	"strings"
@@ -11,6 +10,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 
 	"github.com/ordo-systems/keen-proxy/internal/compile"
+	"github.com/ordo-systems/keen-proxy/internal/devices"
 	"github.com/ordo-systems/keen-proxy/internal/journal"
 	"github.com/ordo-systems/keen-proxy/internal/model"
 	"github.com/ordo-systems/keen-proxy/internal/stats"
@@ -117,6 +117,9 @@ func configChanges(prev, cfg *model.Config) string {
 	count("groups", len(prev.Groups), len(cfg.Groups), reflect.DeepEqual(prev.Groups, cfg.Groups))
 	count("networks", len(prev.Networks), len(cfg.Networks), reflect.DeepEqual(prev.Networks, cfg.Networks))
 	count("devices", len(prev.Clients), len(cfg.Clients), reflect.DeepEqual(prev.Clients, cfg.Clients))
+	if lanIngressChanged(prev.LAN, cfg.LAN) {
+		parts = append(parts, "LAN interfaces changed")
+	}
 	if !reflect.DeepEqual(prev.DNS, cfg.DNS) {
 		parts = append(parts, "DNS changed")
 	}
@@ -154,17 +157,20 @@ func memoryLimitChange(prev, next *model.MemoryLimitMiB) string {
 }
 
 // neighborsChange summarizes newly visible and departed devices.
-func neighborsChange(old, cur map[string]netip.Addr) string {
+func neighborsChange(old, cur map[string]devices.ARPBinding) string {
 	var added, gone []string
-	for mac, ip := range cur {
-		if o, ok := old[mac]; !ok || o != ip {
-			added = append(added, ip.String()+" ("+mac+")")
+	for mac, b := range cur {
+		if o, ok := old[mac]; !ok || o.IP != b.IP {
+			added = append(added, b.IP.String()+" ("+mac+")")
 		}
 	}
-	for mac, ip := range old {
+	for mac, b := range old {
 		if _, ok := cur[mac]; !ok {
-			gone = append(gone, ip.String()+" ("+mac+")")
+			gone = append(gone, b.IP.String()+" ("+mac+")")
 		}
+	}
+	if len(added) == 0 && len(gone) == 0 {
+		return ""
 	}
 	sort.Strings(added)
 	sort.Strings(gone)

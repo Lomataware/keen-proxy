@@ -8,10 +8,12 @@ import (
 	"net"
 	"net/netip"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 
+	"github.com/ordo-systems/keen-proxy/internal/devices"
 	"github.com/ordo-systems/keen-proxy/internal/model"
 	"github.com/ordo-systems/keen-proxy/internal/netfilter"
 )
@@ -25,8 +27,10 @@ const (
 // Input combines validated configuration with runtime address information.
 type Input struct {
 	Config *model.Config
-	// Neighbors maps MAC addresses to ARP/DHCP addresses for clients without static IPs.
-	Neighbors map[string]netip.Addr
+	// ProtectedPrefixes is the runtime snapshot of on-link and local IPv4 destinations.
+	ProtectedPrefixes []netip.Prefix
+	// Neighbors is the ARP snapshot for clients without static IPs.
+	Neighbors devices.Neighbors
 	// RuleSetDir holds local rule-set files referenced by the generated configuration.
 	RuleSetDir string
 }
@@ -73,14 +77,6 @@ type policy struct {
 // Compile builds runtime artifacts from a configuration that has passed Validate.
 func Compile(in Input) (Output, error) {
 	c := in.Config
-	clients, networks, excluded := policies(in)
-
-	var sources []netip.Prefix
-	for _, p := range append(append([]policy{}, clients...), networks...) {
-		if p.mode == model.ModeSplit || p.mode == model.ModeFull {
-			sources = append(sources, p.source)
-		}
-	}
 	conns, err := connections(c)
 	if err != nil {
 		return Output{}, err
@@ -102,6 +98,19 @@ func Compile(in Input) (Output, error) {
 			dnsBypass = append(dnsBypass, addr)
 		}
 	}
+	plan := netfilter.Plan{
+		BlockEncryptedDNS: c.DNS.BlockEncrypted,
+		DNSBypassSources:  dnsBypass,
+		Mode:              c.Intercept.Mode,
+		Interfaces:        c.LAN.IngressInterfaces(),
+		DNSPort:           mustPort(c.DNS.Listen),
+		TCPPort:           c.Intercept.TCPPort,
+		UDPPort:           c.Intercept.UDPPort,
+		FWMark:            c.Intercept.FWMark,
+		Bypass:            bypass,
+		ProtectedPrefixes: in.ProtectedPrefixes,
+	}
+	clients, networks := policies(in, &plan)
 
 	chains, tags := failover(c)
 	sb, err := json.MarshalIndent(singBox(c, in.RuleSetDir, networks, conns, chains, tags), "", "  ")
@@ -123,46 +132,64 @@ func Compile(in Input) (Output, error) {
 		Categories:  geo.categories,
 		ServerHosts: conns.hosts,
 		Failover:    chains,
-		Plan: netfilter.Plan{
-			BlockEncryptedDNS: c.DNS.BlockEncrypted,
-			DNSBypassSources:  dnsBypass,
-			Mode:              c.Intercept.Mode,
-			LAN:               c.LAN.Interface,
-			DNSPort:           mustPort(c.DNS.Listen),
-			TCPPort:           c.Intercept.TCPPort,
-			UDPPort:           c.Intercept.UDPPort,
-			FWMark:            c.Intercept.FWMark,
-			Sources:           sources,
-			Excluded:          excluded,
-			Bypass:            bypass,
-		},
+		Plan:        plan,
 	}, nil
 }
 
-// policies resolves client inheritance and network rules. Client rules take
-// precedence over networks; excluded clients bypass interception even inside
-// participating networks.
-func policies(in Input) (clients, networks []policy, excluded []netip.Addr) {
+// policies resolves client inheritance, populates firewall sources and
+// exclusions, and returns the client and network rules for the engine.
+func policies(in Input, plan *netfilter.Plan) (clients, networks []policy) {
 	c := in.Config
-	type netPol struct {
-		prefix netip.Prefix
-		n      model.Network
-	}
-	var nets []netPol
 	for _, n := range c.Networks {
 		p, _ := netip.ParsePrefix(n.CIDR)
-		nets = append(nets, netPol{p.Masked(), n})
 		networks = append(networks, policy{p.Masked(), n.Mode, n.Target})
 	}
+	multiLAN := len(c.LAN.AdditionalInterfaces) != 0
+	var owners map[netip.Addr]string
+	if multiLAN && len(c.Clients) != 0 {
+		owners = neighborIPv4Owners(in.Neighbors)
+	}
 	for _, cl := range c.Clients {
-		ip, ok := clientIP(cl, in.Neighbors)
-		if !ok {
-			continue // client has no current address
+		var ip netip.Addr
+		var bindings []devices.ARPBinding
+		if cl.IP != "" {
+			var err error
+			ip, err = netip.ParseAddr(cl.IP)
+			if err != nil {
+				continue
+			}
+		} else {
+			mac, err := net.ParseMAC(cl.MAC)
+			if err != nil {
+				continue
+			}
+			key := mac.String()
+			binding, ok := in.Neighbors.Unique[key]
+			if multiLAN {
+				bindings = in.Neighbors.Multiple[key]
+				if len(bindings) == 0 && ok {
+					bindings = []devices.ARPBinding{binding}
+				}
+				if cl.Mode == model.ModeOff {
+					// Another ingress can host a different client at the same IPv4.
+					// Do not add these addresses to the global Off class.
+					for _, b := range bindings {
+						plan.ExcludedIngress = append(plan.ExcludedIngress, netfilter.IngressSource(b))
+					}
+					continue
+				}
+			}
+			// The engine keys positive client policies by source IP. Do not
+			// install one when different MACs are known at that address.
+			if !ok || (multiLAN && owners[binding.IP] != key) {
+				continue
+			}
+			ip = binding.IP
 		}
-		var network *model.Network
-		for i := range nets {
-			if nets[i].prefix.Contains(ip) {
-				network = &nets[i].n
+		var network *policy
+		for i := range networks {
+			if networks[i].source.Contains(ip) {
+				network = &networks[i]
 				break
 			}
 		}
@@ -171,36 +198,66 @@ func policies(in Input) (clients, networks []policy, excluded []netip.Addr) {
 			if network == nil {
 				continue
 			}
-			mode = network.Mode
+			mode = network.mode
 		}
 		if target == "" && network != nil {
-			target = network.Target
+			target = network.target
 		}
 		pol := policy{netip.PrefixFrom(ip, ip.BitLen()), mode, target}
 		if mode == model.ModeOff {
-			if network != nil && network.Mode != model.ModeOff {
-				excluded = append(excluded, ip)
+			if network != nil && network.mode != model.ModeOff {
+				plan.Excluded = append(plan.Excluded, ip)
 				clients = append(clients, pol)
 			}
 			continue
 		}
 		clients = append(clients, pol)
+		if mode != model.ModeSplit && mode != model.ModeFull {
+			continue
+		}
+		if len(bindings) == 0 {
+			plan.Sources = append(plan.Sources, pol.source)
+		} else {
+			// Positive client matches may originate only on observed ingress.
+			// An independently matching subnet rule still uses the shared
+			// engine, which cannot disambiguate reused IPv4 addresses.
+			for _, b := range bindings {
+				plan.SourcesIngress = append(plan.SourcesIngress, netfilter.IngressSource(b))
+			}
+		}
 	}
-	return clients, networks, excluded
+	for _, p := range networks {
+		if p.mode == model.ModeSplit || p.mode == model.ModeFull {
+			plan.Sources = append(plan.Sources, p.source)
+		}
+	}
+	// The kernel matches the union of participating sources. Learned
+	// positives are suppressed on duplicate addresses, so only global
+	// sources can overlap a learned Off client.
+	plan.ExcludedIngress = slices.DeleteFunc(plan.ExcludedIngress, func(source netfilter.IngressSource) bool {
+		return !slices.ContainsFunc(plan.Sources, func(p netip.Prefix) bool { return p.Contains(source.IP) })
+	})
+	return clients, networks
 }
 
-// clientIP prefers a configured static address over a normalized MAC neighbor lookup.
-func clientIP(cl model.Client, neighbors map[string]netip.Addr) (netip.Addr, bool) {
-	if cl.IP != "" {
-		a, err := netip.ParseAddr(cl.IP)
-		return a, err == nil
+func neighborIPv4Owners(neighbors devices.Neighbors) map[netip.Addr]string {
+	owners := make(map[netip.Addr]string, len(neighbors.Unique))
+	add := func(ip netip.Addr, mac string) {
+		if previous, present := owners[ip]; present && previous != mac {
+			owners[ip] = ""
+		} else {
+			owners[ip] = mac
+		}
 	}
-	mac, err := net.ParseMAC(cl.MAC)
-	if err != nil {
-		return netip.Addr{}, false
+	for mac, binding := range neighbors.Unique {
+		add(binding.IP, mac)
 	}
-	a, ok := neighbors[mac.String()]
-	return a, ok
+	for mac, bindings := range neighbors.Multiple {
+		for _, binding := range bindings {
+			add(binding.IP, mac)
+		}
+	}
+	return owners
 }
 
 // obj is a JSON-shaped engine configuration node.

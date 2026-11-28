@@ -8,6 +8,7 @@ package netfilter
 import (
 	"fmt"
 	"net/netip"
+	"slices"
 	"strings"
 
 	"github.com/ordo-systems/keen-proxy/internal/model"
@@ -25,21 +26,37 @@ const (
 type Plan struct {
 	BlockEncryptedDNS bool
 	Mode              model.InterceptMode
-	LAN               string // client ingress interface, such as br0
+	Interfaces        []string // client ingress interfaces, primary first
 	DNSPort           uint16
 	TCPPort           uint16
 	UDPPort           uint16
 	FWMark            uint32
 	// DNSBypassSources exempts only LAN TCP/UDP destination port 53.
 	DNSBypassSources []netip.Addr
-	// Sources lists participating addresses and networks; other devices bypass
-	// userspace interception entirely.
-	Sources []netip.Prefix
+	// Sources lists participating global prefixes and SourcesIngress lists
+	// participating learned hosts scoped to their observed ingress.
+	Sources        []netip.Prefix
+	SourcesIngress []IngressSource
 	// Excluded bypasses individual devices inside Sources (off mode).
 	Excluded []netip.Addr
-	// Bypass lists IPv4 destinations that must never be intercepted.
+	// ExcludedIngress bypasses application interception only for these ingress/IP
+	// pairs. Clients sharing one IPv4 on the same interface cannot be distinguished.
+	ExcludedIngress []IngressSource
+	// Bypass lists IPv4 destinations excluded from TCP REDIRECT and UDP TPROXY.
 	Bypass []netip.Prefix
+	// ProtectedPrefixes also bypass QUIC rejection so the router's own
+	// forwarding policy governs these destinations.
+	ProtectedPrefixes []netip.Prefix
 }
+
+// IngressSource identifies a source address on one client-facing interface.
+type IngressSource struct {
+	IP        netip.Addr
+	Interface string
+}
+
+// SourceCount counts global and ingress-scoped interception sources.
+func (p Plan) SourceCount() int { return len(p.Sources) + len(p.SourcesIngress) }
 
 // Jump connects a built-in chain to an owned interception chain.
 type Jump struct {
@@ -78,32 +95,61 @@ func (p Plan) Jumps() []Jump {
 func (p Plan) Render() string {
 	var b strings.Builder
 	w := func(format string, a ...any) { fmt.Fprintf(&b, format+"\n", a...) }
-	in := "-i " + p.LAN
+	writeDestinationReturns := func(chain string, bypass []netip.Prefix) {
+		for _, d := range bypass {
+			w("-A %s -d %s -j RETURN", chain, d)
+		}
+		for _, d := range p.ProtectedPrefixes {
+			if slices.ContainsFunc(bypass, func(b netip.Prefix) bool {
+				return b.Bits() <= d.Bits() && b.Contains(d.Addr())
+			}) {
+				continue
+			}
+			w("-A %s -d %s -j RETURN", chain, d)
+		}
+	}
+	writeSourceReturns := func(chain string) {
+		for _, e := range p.Excluded {
+			w("-A %s -s %s -j RETURN", chain, host(e))
+		}
+		for _, e := range p.ExcludedIngress {
+			w("-A %s -i %s -s %s -j RETURN", chain, e.Interface, host(e.IP))
+		}
+	}
+	forEachSource := func(write func(iface, cidr string)) {
+		for _, s := range p.SourcesIngress {
+			write(s.Interface, host(s.IP))
+		}
+		for _, in := range p.Interfaces {
+			for _, s := range p.Sources {
+				write(in, s.String())
+			}
+		}
+	}
+	hasSources := p.SourceCount() > 0
 
 	w("*nat")
 	w(":%s - [0:0]", ChainDNS)
 	w(":%s - [0:0]", ChainTCP)
-	for _, source := range p.DNSBypassSources {
-		src := host(source)
+	for _, in := range p.Interfaces {
+		for _, source := range p.DNSBypassSources {
+			src := host(source)
+			for _, proto := range []string{"udp", "tcp"} {
+				w("-A %s -i %s -s %s -p %s -m %s --dport 53 -j RETURN", ChainDNS, in, src, proto, proto)
+			}
+		}
 		for _, proto := range []string{"udp", "tcp"} {
-			w("-A %s %s -s %s -p %s -m %s --dport 53 -j RETURN", ChainDNS, in, src, proto, proto)
+			w("-A %s -i %s -p %s -m %s --dport 53 -j REDIRECT --to-ports %d", ChainDNS, in, proto, proto, p.DNSPort)
 		}
 	}
-	for _, proto := range []string{"udp", "tcp"} {
-		w("-A %s %s -p %s -m %s --dport 53 -j REDIRECT --to-ports %d", ChainDNS, in, proto, proto, p.DNSPort)
-	}
-	if len(p.Sources) > 0 {
-		for _, d := range p.Bypass {
-			w("-A %s -d %s -j RETURN", ChainTCP, d)
-		}
-		for _, e := range p.Excluded {
-			w("-A %s -s %s -j RETURN", ChainTCP, host(e))
-		}
+	if hasSources {
+		writeDestinationReturns(ChainTCP, p.Bypass)
+		writeSourceReturns(ChainTCP)
 		// Port 53 belongs to the DNS chain even if TCP's PREROUTING jump comes first.
 		w("-A %s -p tcp -m tcp --dport 53 -j RETURN", ChainTCP)
-		for _, s := range p.Sources {
-			w("-A %s %s -s %s -p tcp -j REDIRECT --to-ports %d", ChainTCP, in, s, p.TCPPort)
-		}
+		forEachSource(func(in, source string) {
+			w("-A %s -i %s -s %s -p tcp -j REDIRECT --to-ports %d", ChainTCP, in, source, p.TCPPort)
+		})
 	}
 	w("COMMIT")
 
@@ -111,19 +157,15 @@ func (p Plan) Render() string {
 		mark := fmt.Sprintf("0x%x/0x%x", p.FWMark, p.FWMark)
 		w("*mangle")
 		w(":%s - [0:0]", ChainUDP)
-		if len(p.Sources) > 0 {
-			for _, d := range p.Bypass {
-				w("-A %s -d %s -j RETURN", ChainUDP, d)
-			}
+		if hasSources {
+			writeDestinationReturns(ChainUDP, p.Bypass)
 			w("-A %s -p udp -m udp --dport 53 -j RETURN", ChainUDP)
 			w("-A %s -p udp -m udp --dport 443 -j RETURN", ChainUDP) // QUIC is rejected in the filter table
-			for _, e := range p.Excluded {
-				w("-A %s -s %s -j RETURN", ChainUDP, host(e))
-			}
-			for _, s := range p.Sources {
-				w("-A %s %s -s %s -p udp -j TPROXY --on-port %d --on-ip 127.0.0.1 --tproxy-mark %s",
-					ChainUDP, in, s, p.UDPPort, mark)
-			}
+			writeSourceReturns(ChainUDP)
+			forEachSource(func(in, source string) {
+				w("-A %s -i %s -s %s -p udp -j TPROXY --on-port %d --on-ip 127.0.0.1 --tproxy-mark %s",
+					ChainUDP, in, source, p.UDPPort, mark)
+			})
 		}
 		w("COMMIT")
 	}
@@ -132,17 +174,20 @@ func (p Plan) Render() string {
 	w(":%s - [0:0]", ChainQUIC)
 	w(":%s - [0:0]", ChainDNSGuard)
 	if p.BlockEncryptedDNS {
-		for _, proto := range []string{"tcp", "udp"} {
-			w("-A %s %s -p %s --dport 853 -j REJECT", ChainDNSGuard, in, proto)
-			w("-A %s %s -p %s -m conntrack --ctdir ORIGINAL --ctorigdstport 853 -j REJECT", ChainDNSGuard, in, proto)
+		for _, in := range p.Interfaces {
+			for _, proto := range []string{"tcp", "udp"} {
+				w("-A %s -i %s -p %s --dport 853 -j REJECT", ChainDNSGuard, in, proto)
+				w("-A %s -i %s -p %s -m conntrack --ctdir ORIGINAL --ctorigdstport 853 -j REJECT", ChainDNSGuard, in, proto)
+			}
 		}
 	}
-	for _, e := range p.Excluded {
-		w("-A %s -s %s -j RETURN", ChainQUIC, host(e))
+	if hasSources {
+		writeDestinationReturns(ChainQUIC, nil)
 	}
-	for _, s := range p.Sources {
-		w("-A %s %s -s %s -p udp -m udp --dport 443 -j REJECT --reject-with icmp-port-unreachable", ChainQUIC, in, s)
-	}
+	writeSourceReturns(ChainQUIC)
+	forEachSource(func(in, source string) {
+		w("-A %s -i %s -s %s -p udp -m udp --dport 443 -j REJECT --reject-with icmp-port-unreachable", ChainQUIC, in, source)
+	})
 	w("COMMIT")
 	return b.String()
 }

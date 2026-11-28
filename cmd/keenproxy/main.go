@@ -262,7 +262,7 @@ func printDryRun(configPath, arpPath, ruleSetDir string) error {
 	if err != nil {
 		return err
 	}
-	neighbors, _ := devices.ReadARP(arpPath, cfg.LAN.Interface)
+	neighbors, _ := devices.ReadARP(arpPath, cfg.LAN.IngressInterfaces())
 	out, err := compile.Compile(compile.Input{Config: cfg, Neighbors: neighbors, RuleSetDir: ruleSetDir})
 	if err != nil {
 		return err

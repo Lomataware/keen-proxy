@@ -14,6 +14,12 @@ ok() { echo "ok   $*"; }
 
 update-alternatives --set iptables /usr/sbin/iptables-legacy >/dev/null 2>&1 || true
 echo 1 >/proc/sys/net/ipv4/ip_forward
+# Test routed IPv4 hooks, not the host kernel's optional bridge L2 shim.
+# Some hosts inherit this enabled in new namespaces; a bridged datagram then
+# hits the TPROXY rule but never reaches its socket. This write is test-local.
+if [ -e /proc/sys/net/bridge/bridge-nf-call-iptables ]; then
+	echo 0 >/proc/sys/net/bridge/bridge-nf-call-iptables
+fi
 
 # --- Isolated LAN/router/WAN topology
 ip netns add client
@@ -459,6 +465,215 @@ activation_cleanup
 ACTIVATION_TMP=""
 trap - 0 1 2 15
 ok "activation: disabled primary and intermediate bypassed; all-off network/client references block; explicit direct and re-enable restore"
+
+# --- Multiple ingress interfaces, with source-CIDR eligibility on all three links.
+# The two extra clients have WAN return routes, so successful direct traffic
+# (not a timeout) is the negative control for unselected and removed ingress.
+for net in 78 79; do
+	ip netns add "client$net"
+	if [ "$net" = 79 ]; then
+		ip link add lan79 type bridge
+		ip link add veth-79 type veth peer name eth0 netns client79
+		ip link set veth-79 master lan79 up
+	else
+		ip link add "lan$net" type veth peer name eth0 netns "client$net"
+	fi
+	ip addr add "192.168.$net.1/24" dev "lan$net"
+	ip link set "lan$net" up
+	ip -n "client$net" addr add "192.168.$net.10/24" dev eth0
+	ip -n "client$net" link set eth0 up
+	ip -n "client$net" link set lo up
+	ip -n "client$net" route add default via "192.168.$net.1"
+	ip -n wan route add "192.168.$net.0/24" via 198.51.100.1
+done
+ip -n client78 addr add 192.168.78.11/24 dev eth0 # DNS bypass source on additional ingress
+# Neither protected destination is private or covered by a source policy.
+ip addr add 192.0.2.1/24 dev br0
+ip -n client addr add 192.0.2.10/24 dev eth0
+ip addr add 198.18.79.1/24 dev lan79
+ip -n client79 addr add 198.18.79.10/24 dev eth0
+# A more-specific WAN route overlaps the primary LAN aggregate.
+ip route add 192.0.2.128/25 dev veth-w src 198.51.100.1
+ip -n wan addr add 192.0.2.130/32 dev eth0
+ip netns exec wan python3 -u - <<'PY' >/tmp/multi-lan-udp.log 2>&1 &
+import socket
+
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+    s.bind(("198.51.100.3", 3978))
+    print("ready")
+    while True:
+        data, peer = s.recvfrom(1024)
+        s.sendto(data + b" " + peer[0].encode(), peer)
+PY
+UDP_PID=$!
+for i in $(seq 1 20); do
+	grep -qx ready /tmp/multi-lan-udp.log && break
+	sleep 0.1
+done
+grep -qx ready /tmp/multi-lan-udp.log || { cat /tmp/multi-lan-udp.log; fail "UDP echo server"; }
+
+multi_lan_apply() {
+	curl -fsS -m 15 -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+		--data-binary @- http://127.0.0.1:8086/api/config >/dev/null || { tail -30 /tmp/keenproxy.log; fail "$1 Apply"; }
+}
+api_get config >/tmp/multi-lan-baseline.json
+python3 -c '
+import json, sys
+c = json.load(sys.stdin)
+c["lan"]["additional_interfaces"] = ["lan78"]
+c["lan"]["wan"] = "veth-w"
+c["intercept"]["mode"] = "tproxy"
+c["networks"][0]["cidr"] = "192.168.0.0/16"
+c["dns"]["bypass_sources"] = ["192.168.77.11", "192.168.78.11"]
+print(json.dumps(c))
+' </tmp/multi-lan-baseline.json | multi_lan_apply 'enable multiple ingress'
+
+# Unlike HTTPServer, TCPServer starts without a reverse-DNS lookup of its bind address.
+lan_http='import http.server, socketserver, sys
+with socketserver.TCPServer((sys.argv[1], 80), http.server.SimpleHTTPRequestHandler) as server:
+    server.serve_forever()'
+
+wait_lan_http() {
+	for i in $(seq 1 20); do
+		curl -fsS -m 1 --noproxy '*' "http://$1/" >/dev/null 2>&1 && return 0
+		sleep 0.1
+	done
+	return 1
+}
+
+# A live service would be reachable via REDIRECT if it never entered FORWARD.
+check_inter_lan_deny() ( # namespace, router output interface, host, destination range
+	ns=$1 iface=$2 host=$3 prefix=$4
+	ip netns exec "$ns" python3 -u -c "$lan_http" "$host" >"/tmp/inter-lan-$iface.log" 2>&1 &
+	pid=$!
+	wait_lan_http "$host" || { cat "/tmp/inter-lan-$iface.log"; fail "LAN service $host must be reachable from the router"; }
+	iptables -w -N DENY_INTERLAN
+	# Append after the KeenProxy FORWARD jump: a QUIC rejection must not hide this rule.
+	iptables -w -A FORWARD -i lan78 -o "$iface" -d "$prefix" -j DENY_INTERLAN
+	iptables -w -A DENY_INTERLAN -p tcp --dport 80 -j REJECT --reject-with tcp-reset
+	iptables -w -A DENY_INTERLAN -p udp --dport 3978 -j DROP
+	iptables -w -A DENY_INTERLAN -p udp --dport 443 -j DROP
+	if ip netns exec client78 curl -fsS -m 3 --noproxy '*' --interface 192.168.78.10 -H 'Host: steam.test' "http://$host/" >/dev/null 2>&1; then
+		fail "additional ingress bypassed the $iface FORWARD deny via REDIRECT"
+	fi
+	ip netns exec client78 python3 - "$host" <<'PY'
+import socket, sys
+
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+    s.bind(("192.168.78.10", 0))
+    for port in (3978, 443):
+        s.sendto(b"inter-lan", (sys.argv[1], port))
+PY
+	inter_lan_denied() {
+		iptables -w -n -v -x -L DENY_INTERLAN | awk '
+			$3 == "REJECT" || $3 == "DROP" {rules++; if ($1 > 0) hits++}
+			END {exit !(rules == 3 && hits == 3)}
+		'
+	}
+	for i in $(seq 1 20); do
+		inter_lan_denied && break
+		sleep 0.1
+	done
+	inter_lan_denied || { iptables -w -n -v -x -L DENY_INTERLAN; fail "TCP, UDP, and UDP/443 must hit the $iface FORWARD deny"; }
+	iptables -w -D FORWARD -i lan78 -o "$iface" -d "$prefix" -j DENY_INTERLAN
+	iptables -w -F DENY_INTERLAN
+	iptables -w -X DENY_INTERLAN
+	kill "$pid"
+	wait "$pid" || true
+	ok "TCP, UDP, and QUIC from additional ingress respect the router's $iface forwarding deny"
+)
+check_inter_lan_deny client br0 192.0.2.10 192.0.2.0/24
+check_inter_lan_deny client79 lan79 198.18.79.10 198.18.79.0/24
+
+ip netns exec wan python3 -u -c "$lan_http" 192.0.2.130 >/tmp/wan-carve-out.log 2>&1 &
+WAN_CARVE_PID=$!
+wait_lan_http 192.0.2.130 || { cat /tmp/wan-carve-out.log; fail "overlapping WAN host must be reachable from the router"; }
+ip netns exec client78 curl -fsS -m 3 --noproxy '*' --interface 192.168.78.10 -H 'Host: steam.test' \
+	'http://192.0.2.130/?wan-carve-out' >/dev/null || fail "connected WAN HTTP"
+awk '$1 == "198.51.100.1" && $7 == "/?wan-carve-out" {found=1} END {exit !found}' /tmp/wan-carve-out.log ||
+	fail "more-specific WAN destination bypassed the proxy"
+kill "$WAN_CARVE_PID"
+wait "$WAN_CARVE_PID" || true
+ip -n wan addr del 192.0.2.130/32 dev eth0
+ip route del 192.0.2.128/25 dev veth-w
+ip -n client addr del 192.0.2.10/24 dev eth0
+ip addr del 192.0.2.1/24 dev br0
+ip -n client79 addr del 198.18.79.10/24 dev eth0
+ip addr del 198.18.79.1/24 dev lan79
+ok "an overlapping, more-specific connected WAN route still uses the proxy"
+
+# A bare main-table route (no matching interface address) can appear
+# after Apply, as with an unnumbered tunnel. Removal must retire its bypass too.
+wait_protected_route() { # prefix, expected number of application bypass rules
+	for i in $(seq 1 25); do
+		rules=$(iptables-save) || return 1
+		exact=$(printf '%s\n' "$rules" | awk -v dst="$1" '
+			$1 == "-A" && $2 ~ /^KEENPROXY_(TCP|UDP|QUIC)$/ && $3 == "-d" && $4 == dst && $6 == "RETURN" {count++}
+			END {print count+0}
+		')
+		[ "$exact" = "$2" ] && return 0
+		sleep 0.2
+	done
+	return 1
+}
+ip route add 203.0.113.128/25 dev lan78
+wait_protected_route 203.0.113.128/25 3 || fail "watchdog did not bypass a newly attached prefix on additional ingress"
+
+# A failed Apply aimed at another ingress must not replace the live bypass.
+api_get config | python3 -c '
+import json, sys
+c = json.load(sys.stdin)
+c["lan"]["additional_interfaces"] = ["lan79"]
+c["dns"]["listen"] = "0.0.0.0:8086"  # the panel already occupies this TCP listener
+print(json.dumps(c))
+' | curl -sS -m 15 -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+	--data-binary @- http://127.0.0.1:8086/api/config >/tmp/inter-lan-rollback.json || fail "failed Apply request"
+grep -q 'DNS: .*address already in use' /tmp/inter-lan-rollback.json || { cat /tmp/inter-lan-rollback.json; fail "expected DNS bind failure"; }
+api_get config | python3 -c 'import json,sys; assert json.load(sys.stdin)["lan"]["additional_interfaces"] == ["lan78"]' || fail "Apply did not roll back ingress"
+wait_protected_route 203.0.113.128/25 3 || fail "rollback lost the protected prefix on the previous ingress"
+ip route del 203.0.113.128/25 dev lan78
+wait_protected_route 203.0.113.128/25 0 || fail "watchdog kept bypassing a removed prefix"
+ok "watchdog protects and retires bare directly connected routes on additional ingress"
+
+probe_lan() { # namespace, client IPv4, expected DNS answer, expected WAN peer, fresh source port base
+	for transport in +notcp +tcp; do
+		answer=$(ip netns exec "$1" dig "$transport" -b "$2#$5" +short +time=2 +tries=1 \
+			@198.51.100.3 "$5.ads.test" A) || fail "DNS $transport from $2 (probe $5)"
+		[ "$answer" = "$3" ] || fail "DNS $transport from $2 (probe $5): '$answer', want '$3'"
+	done
+	ip netns exec "$1" curl -fsS -m 3 --noproxy '*' --interface "$2" --local-port "$(($5 + 1))" \
+		"http://198.51.100.3/?multi-lan=$5" >/dev/null || fail "HTTP from $2 (probe $5)"
+	awk -v peer="$4" -v uri="/?multi-lan=$5" '$1 == peer && $7 == uri { found=1 } END { exit !found }' \
+		/tmp/http.log || fail "HTTP from $2 did not reach WAN as $4 (probe $5)"
+	ip netns exec "$1" python3 - "$2" "$4" "$5" <<'PY' || fail "UDP from $2 did not reach WAN as $4 (probe $5)"
+import socket, sys
+
+source, peer, probe = sys.argv[1:]
+payload = ("multi-lan-" + probe).encode()
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+    s.bind((source, int(probe) + 2))
+    s.settimeout(2)
+    s.connect(("198.51.100.3", 3978))
+    s.sendall(payload)
+    reply = s.recv(1024)
+    assert reply == payload + b" " + peer.encode(), reply
+PY
+}
+probe_lan client   192.168.77.10 0.0.0.0      198.51.100.1 22300
+probe_lan client78 192.168.78.10 0.0.0.0      198.51.100.1 22310
+probe_lan client78 192.168.78.11 198.51.100.2 198.51.100.1 22320
+probe_lan client79 192.168.79.10 198.51.100.2 192.168.79.10 22330
+ok "both selected ingress interfaces intercept DNS, TCP, and UDP TPROXY; DNS bypass and unselected ingress stay direct"
+
+# Remove only the interface, keeping the eligible CIDR and TPROXY active.
+api_get config | python3 -c 'import json,sys; c=json.load(sys.stdin); del c["lan"]["additional_interfaces"]; print(json.dumps(c))' |
+	multi_lan_apply 'remove additional ingress'
+probe_lan client78 192.168.78.10 198.51.100.2 192.168.78.10 22340
+probe_lan client   192.168.77.10 0.0.0.0      198.51.100.1 22350
+multi_lan_apply 'restore baseline' </tmp/multi-lan-baseline.json
+kill "$UDP_PID"
+wait "$UDP_PID" || true
+ok "removing one ingress via Apply stops intercepting new flows there without changing interception on the primary"
 
 # --- Shutdown removes all interception owned by KeenProxy
 kill -TERM $KPID

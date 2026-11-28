@@ -2,7 +2,6 @@ package daemon
 
 import (
 	"context"
-	"maps"
 	"net/netip"
 	"time"
 
@@ -33,8 +32,15 @@ func (d *Daemon) runDeviceNames(ctx context.Context) {
 // Snapshot and publish under the lock; CLI/DNS work always runs outside it.
 func (d *Daemon) refreshDeviceNames(ctx context.Context, now time.Time) {
 	d.mu.Lock()
-	neighbors := maps.Clone(d.neighbors)
+	unique := d.neighbors.Unique
 	d.mu.Unlock()
+	var neighbors map[string]netip.Addr
+	if unique != nil {
+		neighbors = make(map[string]netip.Addr, len(unique))
+		for mac, b := range unique {
+			neighbors[mac] = b.IP
+		}
+	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	lookup := d.opt.DeviceNames
@@ -48,13 +54,13 @@ func (d *Daemon) refreshDeviceNames(ctx context.Context, now time.Time) {
 		d.deviceNames = map[string]cachedDeviceName{}
 	}
 	for mac, cached := range d.deviceNames {
-		if d.neighbors[mac] != cached.ip || !now.Before(cached.expires) {
+		if d.neighbors.Unique[mac].IP != cached.ip || !now.Before(cached.expires) {
 			delete(d.deviceNames, mac)
 		}
 	}
 	for mac, name := range names {
 		ip, ok := neighbors[mac]
-		if ok && d.neighbors[mac] == ip {
+		if ok && d.neighbors.Unique[mac].IP == ip {
 			d.deviceNames[mac] = cachedDeviceName{name: name, ip: ip, expires: now.Add(5 * time.Minute)}
 		}
 	}

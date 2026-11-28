@@ -6,6 +6,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"strconv"
 
 	"github.com/ordo-systems/keen-proxy/internal/model"
 )
@@ -45,6 +46,23 @@ func (s *Server) yamlExport(w http.ResponseWriter, r *http.Request) {
 		// profiles, including AmneziaWG text, instead of guessing secret field names.
 		cp := c.Clone()
 		cp.LocalPresets = nil
+		interfaces := make(map[string]string)
+		aliasInterface := func(name string) string {
+			if name == "" {
+				return ""
+			}
+			if alias, exists := interfaces[name]; exists {
+				return alias
+			}
+			alias := "interface:" + strconv.Itoa(len(interfaces)+1)
+			interfaces[name] = alias
+			return alias
+		}
+		cp.LAN.Interface = aliasInterface(cp.LAN.Interface)
+		cp.LAN.WAN = aliasInterface(cp.LAN.WAN)
+		for i, name := range cp.LAN.AdditionalInterfaces {
+			cp.LAN.AdditionalInterfaces[i] = aliasInterface(name)
+		}
 		cp.DNS.Upstreams = []string{"REDACTED"}
 		cp.DNS.BypassSources = nil
 		for i := range cp.GeoIP.Databases {

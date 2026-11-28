@@ -124,8 +124,90 @@ func (a API) NoTokenPrefixes() []netip.Prefix {
 
 // LAN identifies the client-facing and provider network interfaces.
 type LAN struct {
-	Interface string `yaml:"interface" json:"interface"` // br0
-	WAN       string `yaml:"wan" json:"wan"`             // provider interface excluded from interception
+	Interface            string            `yaml:"interface" json:"interface"` // primary ingress and panel URL
+	WAN                  string            `yaml:"wan" json:"wan"`             // provider interface excluded from interception
+	AdditionalInterfaces lanInterfaceNames `yaml:"additional_interfaces,omitempty" json:"additional_interfaces,omitempty"`
+}
+
+type lanInterfaceNames []string
+
+// UnmarshalYAML stops YAML from coercing numbers or silently skipping nulls.
+func (names *lanInterfaceNames) UnmarshalYAML(node *yaml.Node) error {
+	if node.Kind != yaml.SequenceNode {
+		return fmt.Errorf("lan.additional_interfaces: expected a list of interface names")
+	}
+	out := make(lanInterfaceNames, len(node.Content))
+	for i, entry := range node.Content {
+		if entry.Kind == yaml.AliasNode {
+			entry = entry.Alias
+		}
+		if entry == nil || entry.Kind != yaml.ScalarNode || entry.ShortTag() != "!!str" {
+			return fmt.Errorf("lan.additional_interfaces[%d]: expected an interface name string", i)
+		}
+		out[i] = entry.Value
+	}
+	*names = out
+	return nil
+}
+
+// IngressInterfaces returns the configured client interfaces, primary first.
+func (l LAN) IngressInterfaces() []string {
+	names := make([]string, 1+len(l.AdditionalInterfaces))
+	names[0] = l.Interface
+	copy(names[1:], l.AdditionalInterfaces)
+	return names
+}
+
+func (l LAN) validate(add func(string, ...any)) {
+	check := func(field, name string) {
+		if !validIngressName(name) {
+			add("%s: expected one interface name (use lan.additional_interfaces for more)", field)
+		} else if name == "lo" || name == l.WAN {
+			add("%s: cannot use loopback or the configured WAN interface", field)
+		}
+	}
+	check("lan.interface", l.Interface)
+	if len(l.AdditionalInterfaces) == 0 {
+		return
+	}
+	seen := make(map[string]bool, 1+len(l.AdditionalInterfaces))
+	seen[l.Interface] = true
+	for i, name := range l.AdditionalInterfaces {
+		field := fmt.Sprintf("lan.additional_interfaces[%d]", i)
+		check(field, name)
+		if seen[name] {
+			add("%s: duplicate interface %q", field, name)
+		}
+		seen[name] = true
+	}
+}
+
+// Restrict names to literal Linux interface tokens safe for iptables-restore.
+func validIngressName(name string) bool {
+	if len(name) == 0 || len(name) > 15 || name == "." || name == ".." || name[0] == '-' || name[len(name)-1] == '+' {
+		return false
+	}
+	for _, ch := range name {
+		if ch < '!' || ch > '~' || strings.ContainsRune(`!"',/:#\*?[]`, ch) {
+			return false
+		}
+	}
+	return true
+}
+
+// boundMultiLANRules caps interface-scoped rules before compilation, including
+// client policies whose ARP addresses may appear after Apply.
+func (c *Config) boundMultiLANRules(add func(string, ...any)) {
+	if len(c.LAN.AdditionalInterfaces) == 0 {
+		return
+	}
+	// Two DNS redirects, up to four guard rules, and at most three rules per
+	// bypass address or participating source (TCP, UDP and QUIC).
+	const maxRules = 16_384
+	perInterface := 6 + 3*(len(c.DNS.BypassSources)+len(c.Networks)+len(c.Clients))
+	if len(c.LAN.AdditionalInterfaces)+1 > maxRules/perInterface {
+		add("lan.additional_interfaces: exceeds the multi-interface firewall rule budget; reduce interfaces, source policies or DNS bypass addresses")
+	}
 }
 
 // DNS configures local interception, upstream transport, and failure policy.
@@ -433,6 +515,8 @@ func (c *Config) Validate() error {
 	c.validateFeatures(add)
 	c.GeoIP.validate(add)
 	c.validateLocalPresets(add)
+	c.LAN.validate(add)
+	c.boundMultiLANRules(add)
 	if mib := c.System.MemoryLimitMiB; mib != nil && (*mib < 1 || *mib > maxMemoryLimitMiB) {
 		add("system.memory_limit_mib: must be a positive integer no greater than %d", maxMemoryLimitMiB)
 	}
@@ -446,8 +530,10 @@ func (c *Config) Validate() error {
 		// Keenetic BusyBox ip accepts table IDs up to 255; 253–255 are reserved.
 		add("intercept.route_table: %d outside range 1–252", c.Intercept.RouteTable)
 	}
-	if _, err := netip.ParseAddrPort(c.DNS.Listen); err != nil {
+	if listen, err := netip.ParseAddrPort(c.DNS.Listen); err != nil {
 		add("dns.listen: %v", err)
+	} else if len(c.LAN.AdditionalInterfaces) != 0 && listen.Addr() != netip.IPv4Unspecified() {
+		add("dns.listen: multiple LAN interfaces require the IPv4 wildcard address (0.0.0.0)")
 	}
 	if _, err := netip.ParseAddrPort(c.API.Listen); err != nil {
 		add("api.listen: %v", err)

@@ -302,7 +302,7 @@ func (d *Daemon) updateGeo(ctx context.Context, id string, manual bool) error {
 	// database while its download was running.
 	if d.cfg != nil && (reload || geoEnabled(d.cfg, installed)) {
 		d.reloadGeoLocked(d.cfg)
-		if out, err := d.compileLocked(); err != nil {
+		if out, err := d.compileLocked(d.plan.ProtectedPrefixes); err != nil {
 			errs = append(errs, fmt.Errorf("routing rule sets: %w", err))
 			d.log.Error("IP rule sets after database update", "err", err)
 		} else {

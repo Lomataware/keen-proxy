@@ -12,7 +12,7 @@ func TestSupportConfigKeepsPolicyTopologyWithoutExposingUserValues(t *testing.T)
 	c := &model.Config{
 		SchemaVersion: 1,
 		API:           model.API{Listen: "192.0.2.9:8086", TokenFile: "/opt/PRIVATE-token", NoTokenFrom: []string{"192.0.2.0/24"}},
-		LAN:           model.LAN{Interface: "PRIVATE-lan", WAN: "PRIVATE-wan"},
+		LAN:           model.LAN{Interface: "PRIVATE-lan", WAN: "PRIVATE-wan", AdditionalInterfaces: []string{"PRIVATE-guest", "PRIVATE-tunnel"}},
 		DNS: model.DNS{
 			Route: "connection", Connection: "PRIVATE-main", Failure: "strict",
 			Upstreams: []string{"https://PRIVATE-resolver.example:8443/PRIVATE-query?token=PRIVATE-query-token", "198.51.100.8", "PRIVATE-invalid-resolver"},
@@ -51,6 +51,10 @@ func TestSupportConfigKeepsPolicyTopologyWithoutExposingUserValues(t *testing.T)
 	}
 	alias := func(kind, value string) string {
 		switch kind + ":" + value {
+		case "interface:PRIVATE-guest":
+			return "interface-guest"
+		case "interface:PRIVATE-tunnel":
+			return "interface-tunnel"
 		case "connection:PRIVATE-main":
 			return "connection-one"
 		case "connection:PRIVATE-spare":
@@ -84,6 +88,7 @@ func TestSupportConfigKeepsPolicyTopologyWithoutExposingUserValues(t *testing.T)
 		}
 	}
 	for _, want := range []string{
+		`"additional_interfaces":["interface-guest","interface-tunnel"]`,
 		`"restorable":false`, `"mode":"tproxy"`, `"mode":"full"`, `"mode":"off"`,
 		`"failure":"strict"`, `"transport":"https"`, `"port":8443`, `"transport":"udp"`, `"transport":"unknown"`,
 		`"address":"host-resolver"`, `"address":"ip-resolver"`,

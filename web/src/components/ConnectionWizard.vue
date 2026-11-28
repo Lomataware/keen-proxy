@@ -38,7 +38,7 @@ import {
 } from '../connectionDraft'
 import { slugify } from '../wgconf'
 import { protocolOf, serverOf } from '../conn'
-import { boundRouterInterface, routerInterfaceID, routerInterfaceName } from '../routerInterface'
+import { boundRouterInterface, canUseRouterVPN, routerInterfaceID, routerInterfaceName } from '../routerInterface'
 import RouterInterfaceSelect from './RouterInterfaceSelect.vue'
 // Owns unsaved input; only a validated selected profile is added to the shared draft.
 const emit = defineEmits<{ close: []; saved: [id: string] }>()
@@ -53,6 +53,8 @@ const step = ref(0),
   fieldError = ref(''),
   advanced = ref(false)
 const routerDevice = ref<string | null>(null)
+const routerInventory = ref<RouterInterface[] | null>(null)
+const canUseRouterDevice = computed(() => canUseRouterVPN(routerInventory.value, routerDevice.value, undefined, store.state.config?.lan))
 const isRouterInterface = computed(() => protocol.value === 'router-interface')
 const fields = reactive<ManualFields>({
   id: '',
@@ -98,7 +100,7 @@ const protocols = computed(() => [
   { id: 'trojan', name: 'Trojan', hint: 'TLS', icon: LockKeyhole },
   { id: 'hysteria2', name: 'Hysteria2', hint: 'QUIC', icon: Network },
   { id: 'socks', name: 'SOCKS', hint: '5 / 4a', icon: Server },
-  { id: 'router-interface', name: t('ui.routerConnection'), hint: t('ui.routerTileHint'), icon: Router },
+  { id: 'router-interface', name: t('ui.routerVPN'), hint: t('ui.routerTileHint'), icon: Router },
 ])
 const protocolName = computed(() => protocol.value === 'raw'
   ? 'sing-box'
@@ -136,6 +138,7 @@ function selectProtocol(value: string) {
     method.value = methods.value[0]!.value
   if (changed) {
     routerDevice.value = null
+    routerInventory.value = null
     fileSequence++
     resetImport(true)
   }
@@ -398,6 +401,7 @@ function report(cause: unknown, fallback = 'ui.invalid') {
 async function build(): Promise<Connection> {
   let candidate: Connection
   if (isRouterInterface.value) {
+    if (!canUseRouterDevice.value) throw new Error('routerDevice')
     const device = routerDevice.value ?? ''
     const id = routerInterfaceID(fields.name ?? '', device, store.state.config?.connections ?? [])
     candidate = manualConnection({ ...fields, id, routerDevice: device })
@@ -433,6 +437,7 @@ async function build(): Promise<Connection> {
   await api.validateConfig(cfg)
   if (!alive) throw new Error(STALE_IMPORT)
   if (seq !== fileSequence || store.state.config !== config) throw new Error(DRAFT_CHANGED)
+  if (isRouterInterface.value && (!canUseRouterDevice.value || routerDevice.value !== boundRouterInterface(candidate))) throw new Error(DRAFT_CHANGED)
   return candidate
 }
 async function validate() {
@@ -572,7 +577,7 @@ async function save() {
             <span>{{ t('dialog.name') }}</span>
             <NInput v-model:value="fields.name" size="large" :disabled="busy" />
           </label>
-          <RouterInterfaceSelect v-model:value="routerDevice" :disabled="busy" @choose="chooseRouterDevice" />
+          <RouterInterfaceSelect v-model:value="routerDevice" :disabled="busy" @inventory="routerInventory = $event" @choose="chooseRouterDevice" />
         </div>
       </section>
       <section v-else>
@@ -750,7 +755,7 @@ async function save() {
         ><NButton
           type="primary"
           :loading="busy"
-          :disabled="busy || (isRouterInterface ? !routerDevice || !fields.name?.trim() : !fields.id)"
+          :disabled="busy || (isRouterInterface ? !canUseRouterDevice || !fields.name?.trim() : !fields.id)"
           @click="validate"
           >{{ t('ui.formatCheck') }}</NButton
         >
@@ -769,7 +774,7 @@ async function save() {
         </div>
         <div class="data-row">
           <span>{{ t('ui.typeMethod') }}</span
-          ><b>{{ reviewedDevice ? t('ui.routerConnection') : protocolOf(validated) }}</b>
+          ><b>{{ reviewedDevice ? t('ui.routerVPN') : protocolOf(validated) }}</b>
         </div>
         <div v-if="reviewedDevice" class="data-row">
           <span>{{ t('ui.routerDevice') }}</span><b class="mono">{{ reviewedDevice }}</b>
@@ -793,7 +798,7 @@ async function save() {
         <p v-if="method === 'file' || method === 'json'">
           {{ t('ui.importOnly') }}
         </p>
-        <NButton type="primary" size="large" :loading="busy" :disabled="busy" @click="save">{{
+        <NButton type="primary" size="large" :loading="busy" :disabled="busy || (isRouterInterface && !canUseRouterDevice)" @click="save">{{
           t('ui.saveDraft')
         }}</NButton>
       </aside>

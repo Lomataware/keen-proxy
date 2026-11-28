@@ -39,6 +39,22 @@ beforeEach(() => {
   store.state.statusError = ''
 })
 
+test('the shared draft treats empty and omitted additional ingress interfaces alike', () => {
+  const draft = config()
+  draft.lan.additional_interfaces = []
+  store.setDraft(draft)
+  assert.equal(store.dirty.value, false)
+  assert.equal(Object.hasOwn(store.state.config!.lan, 'additional_interfaces'), false)
+
+  const withAdditional = config()
+  withAdditional.lan.additional_interfaces = ['br-guest', 'wg0']
+  store.setDraft(withAdditional)
+  assert.equal(store.dirty.value, true)
+  assert.deepEqual(store.state.config!.lan.additional_interfaces, ['br-guest', 'wg0'])
+  store.discard()
+  assert.equal(store.dirty.value, false)
+})
+
 test('Apply sends one snapshot and preserves edits made before the canonical reply', async (t) => {
   const reply = Promise.withResolvers<Response>()
   const put = t.mock.method(globalThis, 'fetch', (_url: RequestInfo | URL, _init?: RequestInit) => reply.promise)

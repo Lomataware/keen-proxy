@@ -20,7 +20,12 @@ func supportConfig(c *model.Config, alias func(kind, value string) string) any {
 			"listen_port":             supportListenPort(c.API.Listen),
 			"tokenless_network_count": len(c.API.NoTokenFrom),
 		},
-		"lan": supportFields{"interface": p("interface", c.LAN.Interface), "wan": p("interface", c.LAN.WAN)},
+		"lan": supportFields{
+			"interface": p("interface", c.LAN.Interface), "wan": p("interface", c.LAN.WAN),
+			"additional_interfaces": supportList(c.LAN.AdditionalInterfaces, func(name string) string {
+				return p("interface", name)
+			}),
+		},
 		"dns": p.dns(c.DNS),
 		"intercept": supportFields{
 			"mode":     supportEnum(string(c.Intercept.Mode), string(model.InterceptRedirect), string(model.InterceptTProxy)),

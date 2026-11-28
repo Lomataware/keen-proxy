@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, reactive, watch } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
 import DNSSettings from '../components/DNSSettings.vue'
 import YAMLSettings from '../components/YAMLSettings.vue'
 import UpdateSettings from '../components/UpdateSettings.vue'
@@ -13,6 +13,7 @@ import { session, store } from '../store'
 import { LOCALES, locale, setLocale, type Locale } from '../i18n'
 import { themePreference, type ThemePreference } from '../theme'
 import { useTProxyReadiness } from '../useTProxyReadiness'
+import type { RouterInterface } from '../types'
 
 const { t } = useI18n()
 const message = useMessage()
@@ -38,6 +39,37 @@ function selectSection(value: string) {
 const geo = computed(() => store.state.status?.geoip)
 
 const cfg = computed(() => store.state.config!)
+const routerInterfaces = ref<RouterInterface[]>([])
+watch(() => visited.has('network'), async (visible) => {
+  if (!visible) return
+  try {
+    routerInterfaces.value = await api.interfaces()
+  } catch {
+    // Suggestions are optional; entering a literal name does not need discovery.
+  }
+}, { immediate: true })
+
+const enteredInterface = ref('')
+const additionalInterfaces = computed<string[]>({
+  get: () => cfg.value.lan.additional_interfaces ?? [],
+  set: (names) => {
+    if (names.length > additionalInterfaces.value.length) enteredInterface.value = ''
+    if (names.length) cfg.value.lan.additional_interfaces = names
+    else delete cfg.value.lan.additional_interfaces
+  },
+})
+const additionalInterfaceOptions = computed(() => {
+  const { interface: primary, wan } = cfg.value.lan
+  // Keep selected names removable, even when missing or recognized as WAN.
+  const names = new Set(additionalInterfaces.value)
+  const eligible = (name: string) => name !== primary && name !== wan && name !== 'lo'
+  const entered = enteredInterface.value
+  if (entered && eligible(entered) && !routerInterfaces.value.some(row => row.name === entered && row.role === 'wan')) names.add(entered)
+  for (const { name, role } of routerInterfaces.value) {
+    if (eligible(name) && role !== 'wan') names.add(name)
+  }
+  return Array.from(names, name => ({ value: name, label: name }))
+})
 
 const {
   result: tproxyResult,
@@ -181,6 +213,24 @@ const themeOptions = computed(() => [
             <template #header><span class="hdr"><Network :size="16" /> {{ t('settings.routerNet') }}</span></template>
             <NForm label-placement="top">
               <NFormItem :label="t('settings.lan')"><NInput v-model:value="cfg.lan.interface" class="mono" placeholder="br0" /></NFormItem>
+              <NFormItem :label="t('settings.additionalLAN')" :label-props="{ for: 'additional-lan' }">
+                <NSelect
+                  v-model:value="additionalInterfaces"
+                  :options="additionalInterfaceOptions"
+                  :filter="(input, option) => !input || option.value === input"
+                  :placeholder="t('settings.additionalLANPlaceholder')"
+                  :input-props="{ id: 'additional-lan', 'aria-describedby': 'additional-lan-hint', spellcheck: false }"
+                  multiple filterable show-on-focus
+                  @search="enteredInterface = $event"
+                  @update:show="shown => { if (!shown) enteredInterface = '' }"
+                />
+                <template #feedback>
+                  <span id="additional-lan-hint">
+                    {{ t('settings.additionalLANHint') }}<br />
+                    {{ t('settings.additionalLANDNSHint') }}
+                  </span>
+                </template>
+              </NFormItem>
               <NFormItem :label="t('settings.wan')"><NInput v-model:value="cfg.lan.wan" class="mono" placeholder="eth3" /></NFormItem>
             </NForm>
           </NCard>

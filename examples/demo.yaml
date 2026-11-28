@@ -32,7 +32,7 @@ groups:
   - {name: "All except Russia", target: fi, countries: [RU], except: true}
 networks:
   - {name: Main LAN, cidr: 192.168.7.0/24, mode: split}
-  - {name: Guest LAN, cidr: 10.1.30.0/24, mode: "off"}
+  - {name: Guest LAN, cidr: 192.168.50.0/24, mode: "off"}
 clients:
   - {name: Phone, mac: "02:00:00:00:00:10", mode: full, target: fi}
   - {name: TV, mac: "aa:bb:cc:dd:ee:01", mode: split}

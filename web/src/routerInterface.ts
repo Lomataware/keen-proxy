@@ -1,4 +1,4 @@
-import type { Connection, RouterInterface } from './types'
+import type { Config, Connection, RouterInterface } from './types'
 import { slugify } from './wgconf.ts'
 
 // Only outbounds that the simple editor can reproduce without losing settings.
@@ -22,6 +22,26 @@ export function editRouterInterface(connection: Connection, name: string, device
 
 export function routerInterfaceName(device: RouterInterface): string {
   return device.label?.trim() || device.name
+}
+
+function isVPNCandidate(device: RouterInterface, lan?: Config['lan']) {
+  return device.role === 'vpn-candidate' && device.name !== lan?.interface && device.name !== lan?.wan &&
+    !lan?.additional_interfaces?.includes(device.name)
+}
+
+export function routerVPNOptions(inventory: readonly RouterInterface[], retained?: string, lan?: Config['lan']) {
+  const choices = inventory.filter(device => isVPNCandidate(device, lan) || device.name === retained).map(device => {
+    const label = routerInterfaceName(device)
+    return { value: device.name, label: label === device.name ? label : `${label} (${device.name})` }
+  })
+  if (retained && !choices.some(option => option.value === retained)) {
+    choices.unshift({ value: retained, label: retained })
+  }
+  return choices
+}
+
+export function canUseRouterVPN(inventory: readonly RouterInterface[] | null, value: string | null, retained?: string, lan?: Config['lan']) {
+  return value !== null && (value === retained || inventory?.some(device => device.name === value && isVPNCandidate(device, lan)) === true)
 }
 
 // Keep the generated ID usable without asking for another field in the wizard.

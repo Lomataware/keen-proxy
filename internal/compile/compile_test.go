@@ -6,15 +6,18 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/ordo-systems/keen-proxy/internal/devices"
 	"github.com/ordo-systems/keen-proxy/internal/engine"
 	box "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/option"
 	sjson "github.com/sagernet/sing/common/json"
 
 	"github.com/ordo-systems/keen-proxy/internal/model"
+	"github.com/ordo-systems/keen-proxy/internal/netfilter"
 )
 
 // Keys are valid base64 encodings of 32 zero bytes; no real keys are needed.
@@ -51,8 +54,8 @@ func compileWith(t *testing.T, phone string) Output {
 	if err != nil {
 		t.Fatal(err)
 	}
-	out, err := Compile(Input{Config: cfg, RuleSetDir: "/var/keenproxy", Neighbors: map[string]netip.Addr{
-		"02:00:00:00:00:10": netip.MustParseAddr(phone),
+	out, err := Compile(Input{Config: cfg, RuleSetDir: "/var/keenproxy", Neighbors: devices.Neighbors{
+		Unique: map[string]devices.ARPBinding{"02:00:00:00:00:10": {IP: netip.MustParseAddr(phone)}},
 	}})
 	if err != nil {
 		t.Fatal(err)
@@ -172,7 +175,7 @@ func TestPlanFromModel(t *testing.T) {
 	if len(p.Excluded) != 1 || p.Excluded[0].String() != "192.168.7.88" {
 		t.Errorf("Excluded = %v", p.Excluded)
 	}
-	if p.DNSPort != 5354 || p.LAN != "br0" {
+	if p.DNSPort != 5354 || !slices.Equal(p.Interfaces, []string{"br0"}) {
 		t.Errorf("plan: %+v", p)
 	}
 	found := false
@@ -183,6 +186,203 @@ func TestPlanFromModel(t *testing.T) {
 	}
 	if !found {
 		t.Error("WireGuard server address must be in Bypass")
+	}
+}
+
+func TestCompileMultipleIngressInterfaces(t *testing.T) {
+	yaml := strings.Replace(testYAML, "interface: br0", "interface: br0, additional_interfaces: [wg-home, br1]", 1)
+	cfg, err := model.Parse([]byte(yaml))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := Compile(Input{Config: cfg, RuleSetDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := out.Plan.Interfaces, []string{"br0", "wg-home", "br1"}; !slices.Equal(got, want) {
+		t.Errorf("Interfaces = %v, want %v", got, want)
+	}
+}
+
+func TestCompileProtectedPrefixes(t *testing.T) {
+	cfg, err := model.Parse([]byte(testYAML))
+	if err != nil {
+		t.Fatal(err)
+	}
+	protected := []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24"), netip.MustParsePrefix("198.51.100.80/32")}
+	out, err := Compile(Input{Config: cfg, ProtectedPrefixes: protected})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(out.Plan.ProtectedPrefixes, protected) || slices.Contains(out.Plan.Sources, protected[0]) {
+		t.Fatalf("protected destinations must be independent of source policies: %+v", out.Plan)
+	}
+}
+
+func TestCompileAmbiguousNeighbors(t *testing.T) {
+	const mac = "aa:bb:cc:dd:ee:01"
+	home := netip.MustParsePrefix("192.0.2.0/24")
+	guest := netip.MustParsePrefix("198.51.100.0/24")
+	homeIP := netip.MustParseAddr("192.0.2.10")
+	guestIP := netip.MustParseAddr("198.51.100.20")
+	offIP := netip.MustParseAddr("203.0.113.30")
+	outsideIP := netip.MustParseAddr("10.0.0.40")
+	staticIP := netip.MustParseAddr("192.0.2.50")
+	neighbors := devices.Neighbors{Multiple: map[string][]devices.ARPBinding{mac: {
+		{IP: outsideIP, Interface: "br0"},
+		{IP: homeIP, Interface: "br0"},
+		{IP: guestIP, Interface: "br1"},
+		{IP: offIP, Interface: "br1"},
+	}}}
+	subnets := []netip.Prefix{home, guest}
+	for _, tc := range []struct {
+		name    string
+		mode    model.Mode
+		ip      string
+		exclude []netip.Addr
+		scoped  []netfilter.IngressSource
+		sources []netip.Prefix
+	}{
+		{name: "off with overlapping subnets", mode: model.ModeOff, scoped: []netfilter.IngressSource{
+			{IP: homeIP, Interface: "br0"}, {IP: guestIP, Interface: "br1"},
+		}, sources: subnets},
+		{name: "split", mode: model.ModeSplit, sources: subnets},
+		{name: "full", mode: model.ModeFull, sources: subnets},
+		{name: "inherit", mode: model.ModeInherit, sources: subnets},
+		{name: "static off", mode: model.ModeOff, ip: staticIP.String(), exclude: []netip.Addr{staticIP}, sources: subnets},
+		{name: "static split", mode: model.ModeSplit, ip: staticIP.String(), sources: []netip.Prefix{netip.PrefixFrom(staticIP, 32), home, guest}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &model.Config{
+				LAN: model.LAN{Interface: "br0", AdditionalInterfaces: []string{"br1"}},
+				Networks: []model.Network{
+					{CIDR: netip.PrefixFrom(homeIP, 32).String(), Mode: model.ModeOff},
+					{CIDR: home.String(), Mode: model.ModeSplit},
+					{CIDR: guest.String(), Mode: model.ModeSplit},
+					{CIDR: "203.0.113.0/24", Mode: model.ModeOff},
+				},
+				Clients: []model.Client{{MAC: strings.ToUpper(mac), IP: tc.ip, Mode: tc.mode}},
+			}
+			cfg.Defaults()
+			out, err := Compile(Input{Config: cfg, Neighbors: neighbors})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(out.Plan.Excluded, tc.exclude) || !slices.Equal(out.Plan.ExcludedIngress, tc.scoped) ||
+				!slices.Equal(out.Plan.Sources, tc.sources) {
+				t.Fatalf("Excluded=%v, ExcludedIngress=%v, Sources=%v; want %v, %v, %v",
+					out.Plan.Excluded, out.Plan.ExcludedIngress, out.Plan.Sources, tc.exclude, tc.scoped, tc.sources)
+			}
+			rules := string(out.RuleSets[classOff+".json"])
+			for _, ip := range []netip.Addr{outsideIP, homeIP, guestIP, offIP, staticIP} {
+				if got := strings.Contains(rules, ip.String()+"/32"); got != slices.Contains(tc.exclude, ip) {
+					t.Errorf("off rule-set has unexpected membership for %v: %s", ip, rules)
+				}
+			}
+		})
+	}
+}
+
+func TestCompileAmbiguousOffKeepsOtherIngress(t *testing.T) {
+	const arp = `IP address HW type Flags HW address Mask Device
+192.0.2.10 0x1 0x2 02:00:00:00:00:01 * br0
+192.0.2.11 0x1 0x2 02:00:00:00:00:01 * br1
+192.0.2.10 0x1 0x2 02:00:00:00:00:02 * br1
+`
+	const shared = "192.0.2.10"
+	cfg := &model.Config{
+		LAN:       model.LAN{Interface: "br0", AdditionalInterfaces: []string{"br1"}},
+		Intercept: model.Intercept{Mode: model.InterceptTProxy},
+		Clients: []model.Client{
+			{MAC: "02:00:00:00:00:01", Mode: model.ModeOff},
+			{MAC: "02:00:00:00:00:02", Mode: model.ModeSplit, IP: shared},
+		},
+	}
+	cfg.Defaults()
+	neighbors := devices.ParseARP(strings.NewReader(arp), cfg.LAN.IngressInterfaces())
+	out, err := Compile(Input{Config: cfg, Neighbors: neighbors})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []netfilter.IngressSource{{IP: netip.MustParseAddr(shared), Interface: "br0"}}
+	if len(out.Plan.Excluded) != 0 || !slices.Equal(out.Plan.ExcludedIngress, want) {
+		t.Fatalf("want only %v excluded: %+v", want, out.Plan)
+	}
+	cidr := shared + "/32"
+	if strings.Contains(string(out.RuleSets[classOff+".json"]), cidr) || !strings.Contains(string(out.RuleSets[classSplit+".json"]), cidr) {
+		t.Fatal("scoped exclusion must not override the positive client class")
+	}
+	rules := out.Plan.Render()
+	for _, chain := range []string{netfilter.ChainTCP, netfilter.ChainUDP, netfilter.ChainQUIC} {
+		prefix := "-A " + chain
+		home := prefix + " -i br0 -s " + cidr
+		guest := prefix + " -i br1 -s " + cidr
+		bypass := strings.Index(rules, home+" -j RETURN")
+		if bypass < 0 || strings.Index(rules, home+" -p ") <= bypass ||
+			!strings.Contains(rules, guest+" -p ") || strings.Contains(rules, guest+" -j RETURN") ||
+			strings.Contains(rules, prefix+" -s "+cidr+" -j RETURN") {
+			t.Errorf("%s: only br0 must bypass interception of %s:\n%s", chain, shared, rules)
+		}
+	}
+	if strings.Contains(rules, "-A "+netfilter.ChainDNS+" -i br0 -s "+cidr) {
+		t.Errorf("scoped exclusion must not affect DNS interception:\n%s", rules)
+	}
+}
+
+func TestCompileConflictingLearnedIPv4DoesNotCreatePositiveOverride(t *testing.T) {
+	const arp = `IP address HW type Flags HW address Mask Device
+192.0.2.10 0x1 0x2 02:00:00:00:00:01 * br0
+192.0.2.10 0x1 0x2 02:00:00:00:00:02 * br1
+`
+	cfg := &model.Config{
+		LAN:     model.LAN{Interface: "br0", AdditionalInterfaces: []string{"br1"}},
+		Clients: []model.Client{{MAC: "02:00:00:00:00:01", Mode: model.ModeSplit}},
+	}
+	cfg.Defaults()
+	neighbors := devices.ParseARP(strings.NewReader(arp), cfg.LAN.IngressInterfaces())
+	out, err := Compile(Input{Config: cfg, Neighbors: neighbors})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Plan.SourceCount() != 0 || strings.Contains(string(out.RuleSets[classSplit+".json"]), "192.0.2.10") {
+		t.Fatalf("conflicting address received a positive override: %+v", out.Plan)
+	}
+}
+
+func TestCompileLearnedPositiveUsesObservedIngress(t *testing.T) {
+	const arp = `IP address HW type Flags HW address Mask Device
+192.0.2.10 0x1 0x2 02:00:00:00:00:01 * br0
+192.0.2.10 0x1 0x2 02:00:00:00:00:01 * br1
+`
+	const cidr = "192.0.2.10/32"
+	ip := netip.MustParseAddr("192.0.2.10")
+	cfg := &model.Config{
+		LAN:       model.LAN{Interface: "br0", AdditionalInterfaces: []string{"br1", "wg-home"}},
+		Intercept: model.Intercept{Mode: model.InterceptTProxy},
+		Clients:   []model.Client{{MAC: "02:00:00:00:00:01", Mode: model.ModeSplit}},
+	}
+	cfg.Defaults()
+	neighbors := devices.ParseARP(strings.NewReader(arp), cfg.LAN.IngressInterfaces())
+	out, err := Compile(Input{Config: cfg, Neighbors: neighbors})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []netfilter.IngressSource{{IP: ip, Interface: "br0"}, {IP: ip, Interface: "br1"}}
+	if len(out.Plan.Sources) != 0 || !slices.Equal(out.Plan.SourcesIngress, want) {
+		t.Fatalf("want learned sources only on %v: %+v", want, out.Plan)
+	}
+	if !strings.Contains(string(out.RuleSets[classSplit+".json"]), cidr) {
+		t.Fatal("scoped firewall sources lost the client policy in the engine")
+	}
+	rules := out.Plan.Render()
+	for _, chain := range []string{netfilter.ChainTCP, netfilter.ChainUDP, netfilter.ChainQUIC} {
+		prefix := "-A " + chain + " -i "
+		hasSource := func(iface string) bool {
+			return strings.Contains(rules, prefix+iface+" -s "+cidr+" ")
+		}
+		if !hasSource("br0") || !hasSource("br1") || hasSource("wg-home") {
+			t.Errorf("%s: learned IPv4 must not intercept on the ARP-less ingress:\n%s", chain, rules)
+		}
 	}
 }
 
@@ -249,7 +449,7 @@ func TestPlanFromModelDNSBypassSources(t *testing.T) {
 	if len(got) != 2 || got[0] != netip.MustParseAddr("192.168.31.53") || got[1] != netip.MustParseAddr("192.168.31.54") {
 		t.Fatalf("DNSBypassSources = %v", got)
 	}
-	if len(out.Plan.Sources) != 0 || len(out.Plan.Excluded) != 0 {
+	if out.Plan.SourceCount() != 0 || len(out.Plan.Excluded) != 0 {
 		t.Fatal("DNS bypass must not change participation or device exclusion")
 	}
 }

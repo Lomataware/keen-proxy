@@ -91,7 +91,7 @@ export interface Config {
  schema_version?: number
  filters?: {sources: FilterSource[]; exceptions:string[]}
   api: { listen: string; token_file: string; no_token_from?: string[] }
-  lan: { interface: string; wan: string }
+  lan: { interface: string; wan: string; additional_interfaces?: string[] }
   dns: DNSConfig
   intercept: { mode: InterceptMode; tcp_port: number; udp_port: number; fwmark: number; route_table: number }
   geoip: GeoIPConfig
@@ -183,6 +183,9 @@ export interface RouterInterface {
   name: string
   label?: string
   up: boolean
+  kind?: string
+  role?: 'lan' | 'wan' | 'vpn-candidate' | 'vpn-server'
+  ipv4_subnets?: string[]
 }
 
 // Display metadata returned by the server-side connection-link parser.

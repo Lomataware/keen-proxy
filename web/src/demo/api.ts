@@ -19,6 +19,22 @@ function download(data: unknown, type: string) {
   return URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type }))
 }
 
+function redactInterfaces(lan: Config['lan']) {
+  const aliases = new Map<string, string>()
+  function alias(name: string) {
+    if (!name) return name
+    let value = aliases.get(name)
+    if (!value) {
+      value = `interface:${aliases.size + 1}`
+      aliases.set(name, value)
+    }
+    return value
+  }
+  lan.interface = alias(lan.interface)
+  lan.wan = alias(lan.wan)
+  if (lan.additional_interfaces) lan.additional_interfaces = lan.additional_interfaces.map(alias)
+}
+
 // Poll the local journal and deliver only records added after subscription.
 function journalStream(kind: JournalKind) {
   let cursor = demo.journal(kind, { limit: 1 }).entries[0]?.id ?? 0
@@ -94,10 +110,11 @@ export const api = {
     { mac: '02:00:00:00:00:40', ip: '192.168.7.40', hostname: 'nas.local', hostname_source: 'dns' as const },
   ],
   interfaces: async (): Promise<RouterInterface[]> => [
-    { name: 'br0', label: 'LAN', up: true },
-    { name: 'eth3', label: 'Internet', up: true },
-    { name: 'nwg0', label: 'Home WireGuard', up: true },
-    { name: 'wg0', up: false },
+    { name: 'br0', label: 'LAN', up: true, kind: 'bridge', role: 'lan', ipv4_subnets: ['192.168.7.0/24'] },
+    { name: 'br-guest', label: 'Guest', up: true, kind: 'bridge', role: 'lan', ipv4_subnets: ['192.168.50.0/24'] },
+    { name: 'eth3', label: 'Internet', up: true, kind: 'ether', role: 'wan', ipv4_subnets: ['198.51.100.0/24'] },
+    { name: 'nwg0', label: 'Home WireGuard', up: true, kind: 'wireguard', role: 'vpn-server', ipv4_subnets: ['10.20.0.0/24'] },
+    { name: 'wg0', up: false, kind: 'wireguard', role: 'vpn-candidate' },
   ],
   parseLink: async (link: string) => parseLink(link),
   importAmnezia: async (_uri: string): Promise<{ profiles: Connection[] }> => { throw new Error('amnezia_demo_unavailable') },
@@ -116,6 +133,7 @@ export const api = {
     // Match the support-only field policy in internal/api/yaml.go. Copy only
     // connection metadata so new protocol payloads cannot leak by default.
     delete config.local_presets
+    redactInterfaces(config.lan)
     config.dns.upstreams = ['REDACTED']
     delete config.dns.bypass_sources
     // Browser saves do not migrate the legacy single-database URL.

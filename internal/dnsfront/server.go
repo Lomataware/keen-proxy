@@ -37,6 +37,7 @@ type Config struct {
 	OnBlock          func(name, client, source string)
 	Observe          func(name string, response *dns.Msg)
 	Listen           string
+	IPv4Only         bool // Limit wildcard listeners, not upstream transports.
 	Upstreams        []model.Upstream
 	Fallback         string // System resolver host:port over UDP.
 	Timeout          time.Duration
@@ -102,12 +103,16 @@ func New(cfg Config) *Server {
 // redirection can be installed safely afterward.
 func (s *Server) Start() error {
 	h := dns.HandlerFunc(s.serve)
-	udpConn, err := net.ListenPacket("udp", s.cfg.Listen)
+	udpNetwork, tcpNetwork := "udp", "tcp"
+	if s.cfg.IPv4Only {
+		udpNetwork, tcpNetwork = "udp4", "tcp4"
+	}
+	udpConn, err := net.ListenPacket(udpNetwork, s.cfg.Listen)
 	if err != nil {
 		return err
 	}
 	// Bind TCP to the actual UDP address, including an automatically assigned port.
-	tcpLn, err := net.Listen("tcp", udpConn.LocalAddr().String())
+	tcpLn, err := net.Listen(tcpNetwork, udpConn.LocalAddr().String())
 	if err != nil {
 		udpConn.Close()
 		return err

@@ -93,8 +93,42 @@ function validateDNSUpstreams({ upstreams, bootstrap, route }: Config['dns']) {
   }
 }
 
+function validateIngress({ lan, dns, networks, clients }: Config) {
+  const primary = lan.interface == null || lan.interface === '' ? 'br0' : lan.interface
+  const listen = dns.listen == null || dns.listen === '' ? '0.0.0.0:5354' : dns.listen
+  const additional = lan.additional_interfaces ?? []
+  if (!Array.isArray(additional)) throw new Error('lan.additional_interfaces: expected a list of interface names')
+
+  const seen = new Set<string>()
+  function check(field: string, name: string) {
+    if (typeof name !== 'string' || !name.length || name.length > 15 ||
+      name.startsWith('-') || name.endsWith('+') || name === '.' || name === '..' || /[^\x21-\x7e]|[!"',\/:#\\*?[\]]/.test(name)) {
+      throw new Error(`${field}: expected one interface name (use lan.additional_interfaces for more)`)
+    }
+    if (name === 'lo' || name === lan.wan) throw new Error(`${field}: cannot use loopback or the configured WAN interface`)
+    if (seen.has(name)) throw new Error(`${field}: duplicate interface ${JSON.stringify(name)}`)
+    seen.add(name)
+  }
+  check('lan.interface', primary)
+  additional.forEach((name, index) => check(`lan.additional_interfaces[${index}]`, name))
+
+  if (additional.length) {
+    // Match the server's conservative budget for interface-scoped rules.
+    const perInterface = 6 + 3 * ((dns.bypass_sources?.length ?? 0) + (networks?.length ?? 0) + (clients?.length ?? 0))
+    if ((additional.length + 1) * perInterface > 16_384) {
+      throw new Error('lan.additional_interfaces: exceeds the multi-interface firewall rule budget; reduce interfaces, source policies or DNS bypass addresses')
+    }
+    const [host, port, extra] = typeof listen === 'string' ? listen.split(':') : []
+    if (host !== '0.0.0.0' || !port || /\D/.test(port) || Number(port) > 65535 || extra !== undefined) {
+      throw new Error('dns.listen: multiple LAN interfaces require the IPv4 wildcard address (0.0.0.0) and a valid port')
+    }
+  }
+  return { primary, listen }
+}
+
 // This small validation subset protects the demo state; the real daemon is authoritative.
 function validate(config: Config) {
+  const ingress = validateIngress(config)
   const ids = (config.connections ?? []).map(c => c.id)
   if (new Set(ids).size !== ids.length || ids.some(id => !id)) throw new Error('Connection IDs must be non-empty and unique')
   const targets = new Set([...ids, 'direct', 'block'])
@@ -119,6 +153,7 @@ function validate(config: Config) {
   for (const [index, source] of sources?.entries() ?? []) {
     if (!isDNSBypassSource(source)) throw new Error(`dns.bypass_sources[${index}]: expected a unicast IPv4 address`)
   }
+  return ingress
 }
 
 // JSON object member order is immaterial. Profile and nested array order are not.
@@ -173,10 +208,13 @@ export function createDemo(now: () => number = () => Date.now()) {
   const telemetry = createTelemetry(now, lookupGeo)
 
   function save(config: Config) {
-    validate(config)
+    const { primary, listen } = validate(config)
     telemetry.sync(saved)
     previous = copy(saved)
     saved = copy(config)
+    saved.lan.interface = primary
+    saved.dns.listen = listen
+    if (!saved.lan.additional_interfaces?.length) delete saved.lan.additional_interfaces
     if (!saved.dns.bypass_sources?.length) delete saved.dns.bypass_sources
     // Null is inherit. Persist omission, never zero.
     if (saved.system == null || saved.system.memory_limit_mib == null) {
@@ -319,7 +357,7 @@ function status(saved: Config, started: string): Status {
   return {
     started, mode: saved.intercept.mode, sources: 2, connections: saved.connections?.length ?? 0,
     groups: saved.groups?.length ?? 0, entries: (saved.groups ?? []).reduce((n, g) => n + g.entries.length, 0),
-    clients: saved.clients?.length ?? 0, online_devices: 4, dns: '127.0.0.1:5353', firewall: true, restored: 0,
+    clients: saved.clients?.length ?? 0, online_devices: 4, dns: saved.dns.listen, firewall: true, restored: 0,
     geoip: geoSummary(saved, started), conn_countries: { fi: 'FI', nl: 'NL', de: 'DE' },
     failover: failover(saved),
     health: Object.fromEntries(active.map(connection => [connection.id, { ok: true, checked: new Date().toISOString(), since: started, latency_ms: 42 }])),

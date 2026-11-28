@@ -13,6 +13,7 @@ import (
 )
 
 const firewallVerifyRetryDelay = 250 * time.Millisecond
+const firewallDetachTimeout = time.Second
 
 // installFirewall installs the current plan and makes shutdown responsible for its cleanup.
 // A failed update stays pending even when the previous entry jumps remain installed.
@@ -26,26 +27,33 @@ func (d *Daemon) installFirewall(ctx context.Context) error {
 		}
 		d.plan.DNSPort = addr.Port()
 	}
+	// A failed restore can still leave some tables or entry jumps installed.
+	d.planOn = true
 	if err := d.opt.Firewall.Apply(ctx, d.plan); err != nil {
 		d.planPending = true
 		return err
 	}
-	d.planOn, d.planPending = true, false
+	d.planPending = false
 	return nil
 }
 
-func (d *Daemon) detachStartupJumps() error {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+func (d *Daemon) detachFirewallLocked(ctx context.Context) error {
+	d.planDetachPending = true
+	ctx, cancel := context.WithTimeout(ctx, firewallDetachTimeout)
 	defer cancel()
-	// After a crash the old mode is unknown. TPROXY's plan includes the entry
-	// jumps shared with REDIRECT, and Detach leaves all chains and routes alone.
-	return d.opt.Firewall.Detach(ctx, netfilter.Plan{Mode: model.InterceptTProxy})
+	// The superset of jumps also covers residual TPROXY rules from a crash
+	// or a partially applied mode change.
+	if err := d.opt.Firewall.Detach(ctx, netfilter.Plan{Mode: model.InterceptTProxy}); err != nil {
+		return err
+	}
+	d.planOn, d.planDetachPending = false, false
+	return nil
 }
 
 // checkFirewall runs under d.mu. An installed or pending plan can be repaired;
 // a pending plan must be applied even if residual entry jumps pass inspection.
 func (d *Daemon) checkFirewall(ctx context.Context, trigger string) {
-	if ctx.Err() != nil || (!d.planOn && !d.planPending) {
+	if ctx.Err() != nil || d.planDetachPending || d.rollbackPending != nil || (!d.planOn && !d.planPending) {
 		return
 	}
 	started := time.Now()
