@@ -267,6 +267,7 @@ func (d *Daemon) switchLocked(now time.Time) {
 				fmt.Sprintf("«%s» available again for %s — traffic via it instead of «%s»", d.connName(next), roundDur(now.Sub(d.health[next].since)), d.connName(cur)))
 		}
 	}
+	d.switchSubscriptionsLocked(now)
 }
 
 // reselectLocked restores selections after engine restarts, which reset to the
@@ -284,6 +285,20 @@ func (d *Daemon) reselectLocked() {
 			cur = fc.Chain[0]
 		}
 		d.active[fc.ID] = cur
+	}
+	for _, sc := range d.subChains {
+		keep[sc.ID] = true
+		cur := d.active[sc.ID]
+		if sc.Mode == model.SubscriptionManual {
+			// Manual selection applies immediately, without an engine restart.
+			cur = sc.DefaultMember()
+		} else if index(sc.Members, cur) < 0 {
+			cur = sc.Members[0]
+		}
+		if cur != sc.Members[0] && !d.eng.Select(sc.Tag, cur) {
+			cur = sc.Members[0]
+		}
+		d.active[sc.ID] = cur
 	}
 	for id := range d.active {
 		if !keep[id] {

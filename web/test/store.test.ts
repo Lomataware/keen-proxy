@@ -20,7 +20,7 @@ function config(): Config {
     intercept: { mode: 'redirect', tcp_port: 12345, udp_port: 12346, fwmark: 1, route_table: 100 },
     geoip: { databases: [] },
     filters: { sources: [], exceptions: [] },
-    connections: [], groups: [], networks: [], clients: [],
+    connections: [], subscriptions: [], groups: [], networks: [], clients: [],
   }
 }
 

@@ -84,9 +84,9 @@ test('preset preview changes only a returned draft and rejects unknown presets',
 
 test('all diagnostic and DNS data is explicitly simulated', () => {
   const demo = createDemo()
-  assert.equal(demo.status().connections, 3)
-  assert.equal(demo.status().groups, 6)
-  assert.equal(demo.status().entries, 15)
+  assert.equal(demo.status().connections, 5)
+  assert.equal(demo.status().groups, 7)
+  assert.equal(demo.status().entries, 18)
   assert.equal(demo.status().health?.fi?.ok, true)
   assert.equal(demo.status().mode, 'tproxy')
   assert.ok(demo.status().geoip.built)
@@ -124,7 +124,7 @@ test('empty optional collections still render status, history and a preset previ
 test('synthetic traffic and journal records stay consistent with configured profiles', () => {
   const demo = createDemo()
   const stats = demo.stats()
-  assert.deepEqual(stats.outbounds!.map(o => o.tag), ['fi', 'nl', 'de', 'direct'])
+  assert.deepEqual(stats.outbounds!.map(o => o.tag), ['fi', 'nl', 'de', 'sub-demo-a1', 'sub-demo-b2', 'direct'])
   assert.equal(stats.outbounds![0]!.series!.length, 60)
   for (const kind of ['routes', 'audit', 'system'] as const) assert.ok(demo.journal(kind).entries.length > 0)
   assert.ok(demo.domains().records.length > 0)

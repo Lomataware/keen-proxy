@@ -3,7 +3,7 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { NAlert, NButton, NCheckbox, NDynamicInput, NForm, NFormItem, NInput, NSelect } from 'naive-ui'
 import { api } from '../api'
-import { store, selectableConnections } from '../store'
+import { store, selectableConnections, selectableSubscriptions } from '../store'
 import { dnsTunnelChoices, selectDNSResolver } from '../dnsSettings'
 import type { DNSProfile, DNSCheck, FeatureStatus, DNSConfig } from '../types'
 const { t } = useI18n()
@@ -73,7 +73,9 @@ function selectedResolversFor(endpoint: string) {
 
 watch(cfg, () => customSlots.value.clear())
 watch(dns, () => { result.value = undefined }, { deep: true })
-const conns = computed(() => dnsTunnelChoices(selectableConnections(dns.value.connection), cfg.value.connections ?? []))
+const conns = computed(() => dnsTunnelChoices(
+  [...selectableConnections(dns.value.connection), ...selectableSubscriptions(dns.value.connection)],
+  cfg.value.connections ?? [], 'direct', cfg.value.subscriptions ?? []))
 const routes = computed(() => [
   { label: t('features.dnsLegacy'), value: '' },
   { label: t('features.dnsDirect'), value: 'direct' },
@@ -110,7 +112,7 @@ function removeBootstrap(host: string) {
 function changeRoute(route: DNSConfig['route']) {
   dns.value.route = route
   if (route === 'connection') {
-    const strictChoices = dnsTunnelChoices(conns.value, cfg.value.connections ?? [], 'strict')
+    const strictChoices = dnsTunnelChoices(conns.value, cfg.value.connections ?? [], 'strict', cfg.value.subscriptions ?? [])
     dns.value.connection = strictChoices.find(({ value }) => value === dns.value.connection)?.value ?? strictChoices[0]?.value
     dns.value.failure = 'strict'
   } else {

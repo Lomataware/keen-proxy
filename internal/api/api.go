@@ -33,6 +33,7 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/model"
 	"github.com/ordo-systems/keen-proxy/internal/resourceexchange"
 	"github.com/ordo-systems/keen-proxy/internal/stats"
+	"github.com/ordo-systems/keen-proxy/internal/subscription"
 	"github.com/ordo-systems/keen-proxy/internal/trusttunnel"
 	"github.com/ordo-systems/keen-proxy/internal/update"
 )
@@ -47,6 +48,9 @@ type Daemon interface {
 	RefreshDomains(context.Context, []string, bool) (daemon.DomainStatus, error)
 	Config() *model.Config
 	Apply(ctx context.Context, cfg *model.Config) error
+	// RefreshSubscription downloads one feed now; force applies a changed
+	// server list even while connections are active.
+	RefreshSubscription(ctx context.Context, id string, force bool) error
 	Status(ctx context.Context) daemon.Status
 	Devices() []daemon.Device
 	Stats(withSeries bool) stats.Snapshot
@@ -132,6 +136,8 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /api/devices", s.auth(s.devices))
 	mux.Handle("GET /api/interfaces", s.auth(s.interfaces))
 	mux.Handle("POST /api/links/parse", s.auth(s.parseLink))
+	mux.Handle("POST /api/subscriptions/preview", s.auth(s.subscriptionPreview))
+	mux.Handle("POST /api/subscriptions/refresh", s.auth(s.subscriptionRefresh))
 	mux.Handle("POST /api/amnezia/import", s.auth(s.amneziaImport))
 	mux.Handle("GET /api/stats", s.auth(s.stats))
 	mux.Handle("GET /api/stats/hosts", s.auth(s.hosts))
@@ -384,6 +390,64 @@ func (s *Server) parseLink(w http.ResponseWriter, r *http.Request) {
 		"type": model.ConnLink, "name": links.Name(link), "protocol": o["type"],
 		"server": o["server"], "port": o["server_port"], "tls": o["tls"] != nil, "transport": o["transport"],
 	})
+}
+
+// subscriptionPreview downloads and parses a feed without touching the draft,
+// so the creation dialog can show what a subscription URL contains.
+func (s *Server) subscriptionPreview(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		URL string `json:"url"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 8<<10)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request")
+		return
+	}
+	body, userinfo, err := subscription.Fetch(r.Context(), strings.TrimSpace(req.URL))
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, err.Error())
+		return
+	}
+	servers, err := subscription.Parse(body)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, err.Error())
+		return
+	}
+	out := make([]map[string]any, 0, len(servers))
+	for _, srv := range servers {
+		o, err := srv.ParseOutbound()
+		if err != nil {
+			continue
+		}
+		typ := model.ConnLink
+		if srv.Link == "" {
+			typ = model.ConnSingBox
+		}
+		out = append(out, map[string]any{
+			"name": srv.Name, "type": typ, "protocol": o["type"],
+			"server": o["server"], "port": o["server_port"],
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"servers": out, "userinfo": userinfo})
+}
+
+// subscriptionRefresh triggers an immediate feed download for one subscription.
+func (s *Server) subscriptionRefresh(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ID    string `json:"id"`
+		Force bool   `json:"force"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 8<<10)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
+	defer cancel()
+	ctx = daemon.WithActor(ctx, daemon.Actor{Who: "user", From: clientIP(r)})
+	if err := s.D.RefreshSubscription(ctx, strings.TrimSpace(req.ID), req.Force); err != nil {
+		writeError(w, http.StatusUnprocessableEntity, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 // ui serves embedded assets and falls back to index.html for client-side routes

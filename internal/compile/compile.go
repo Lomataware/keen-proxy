@@ -49,7 +49,9 @@ type Output struct {
 	ServerHosts map[string]string
 	// Failover describes chains the daemon probes and switches through selectors.
 	Failover []FailoverChain
-	Plan     netfilter.Plan
+	// Subscriptions describes subscription selectors the daemon manages.
+	Subscriptions []SubscriptionChain
+	Plan          netfilter.Plan
 }
 
 // Client classes depend only on configured connections; address updates change
@@ -104,7 +106,11 @@ func Compile(in Input) (Output, error) {
 	}
 
 	chains, tags := failover(c)
-	sb, err := json.MarshalIndent(singBox(c, in.RuleSetDir, networks, conns, chains, tags), "", "  ")
+	subChains, subTags := subscriptions(c)
+	for id, tag := range subTags {
+		tags[id] = tag
+	}
+	sb, err := json.MarshalIndent(singBox(c, in.RuleSetDir, networks, conns, chains, subChains, tags), "", "  ")
 	if err != nil {
 		return Output{}, err
 	}
@@ -117,12 +123,13 @@ func Compile(in Input) (Output, error) {
 		sets[name] = raw
 	}
 	return Output{
-		SingBox:     sb,
-		RuleSets:    sets,
-		Countries:   geo.countries,
-		Categories:  geo.categories,
-		ServerHosts: conns.hosts,
-		Failover:    chains,
+		SingBox:       sb,
+		RuleSets:      sets,
+		Countries:     geo.countries,
+		Categories:    geo.categories,
+		ServerHosts:   conns.hosts,
+		Failover:      chains,
+		Subscriptions: subChains,
 		Plan: netfilter.Plan{
 			BlockEncryptedDNS: c.DNS.BlockEncrypted,
 			DNSBypassSources:  dnsBypass,
@@ -232,8 +239,55 @@ func failover(c *model.Config) ([]FailoverChain, map[string]string) {
 	return chains, tags
 }
 
+// SubscriptionChain describes a subscription selector and its member exits.
+// Unlike fallback chains, subscription switches keep existing connections so
+// long-lived sessions survive a server change. The compiled default is always
+// the first member; the daemon applies manual selection at runtime so changing
+// it never restarts the engine.
+type SubscriptionChain struct {
+	ID       string   // subscription ID referenced by groups and clients
+	Tag      string   // selector tag
+	Mode     string   // auto (best latency) or manual
+	Selected string   // manual member selection
+	Members  []string // enabled member IDs; block when the subscription has no exit
+}
+
+// DefaultMember is the member a subscription starts with before probing.
+func (sc SubscriptionChain) DefaultMember() string {
+	if sc.Mode == model.SubscriptionManual {
+		for _, m := range sc.Members {
+			if m == sc.Selected {
+				return m
+			}
+		}
+	}
+	return sc.Members[0]
+}
+
+// SubscriptionTagPrefix plus a subscription ID names its selector.
+const SubscriptionTagPrefix = "subscription-"
+
+// subscriptions maps subscription targets to selectors over their enabled
+// members. A disabled or empty subscription blocks instead of leaking direct.
+func subscriptions(c *model.Config) ([]SubscriptionChain, map[string]string) {
+	var chains []SubscriptionChain
+	tags := map[string]string{}
+	for _, s := range c.Subscriptions {
+		sc := SubscriptionChain{ID: s.ID, Tag: SubscriptionTagPrefix + s.ID, Mode: s.Mode, Selected: s.Selected}
+		if !s.Disabled {
+			sc.Members = c.ActiveSubscriptionMembers(s.ID)
+		}
+		if len(sc.Members) == 0 {
+			sc.Members = []string{model.TargetBlock}
+		}
+		chains = append(chains, sc)
+		tags[s.ID] = sc.Tag
+	}
+	return chains, tags
+}
+
 // singBox orders global blocks, client policies, and network policies after sniffing.
-func singBox(c *model.Config, ruleSetDir string, networks []policy, conns connOut, chains []FailoverChain, tags map[string]string) obj {
+func singBox(c *model.Config, ruleSetDir string, networks []policy, conns connOut, chains []FailoverChain, subChains []SubscriptionChain, tags map[string]string) obj {
 	inbounds := []obj{{"type": "redirect", "tag": tagTCPIn, "listen": "0.0.0.0", "listen_port": c.Intercept.TCPPort}}
 	sniffIn := []string{tagTCPIn}
 	if c.Intercept.Mode == model.InterceptTProxy {
@@ -272,7 +326,7 @@ func singBox(c *model.Config, ruleSetDir string, networks []policy, conns connOu
 	cfg := obj{
 		"log":       obj{"level": "warn", "timestamp": true},
 		"inbounds":  inbounds,
-		"outbounds": append(append([]obj{{"type": "direct", "tag": tagDirect}}, conns.outbounds...), selectors(chains)...),
+		"outbounds": append(append([]obj{{"type": "direct", "tag": tagDirect}}, conns.outbounds...), selectors(chains, subChains)...),
 		"route":     route,
 	}
 	if len(conns.endpoints) > 0 {
@@ -289,19 +343,34 @@ func singBox(c *model.Config, ruleSetDir string, networks []policy, conns connOu
 	return cfg
 }
 
-// selectors emits one selector per chain. Switching closes existing connections
-// so applications reconnect through the newly selected outbound.
-func selectors(chains []FailoverChain) []obj {
+// selectors emits one selector per chain. Fallback switching closes existing
+// connections so applications reconnect through the newly selected outbound;
+// subscription switching keeps them so calls and streams survive server changes.
+func selectors(chains []FailoverChain, subChains []SubscriptionChain) []obj {
 	var out []obj
 	blockAdded := false
-	for _, fc := range chains {
-		if fc.Chain[0] == model.TargetBlock && !blockAdded {
+	addBlock := func() {
+		if !blockAdded {
 			out = append(out, obj{"type": "block", "tag": model.TargetBlock})
 			blockAdded = true
+		}
+	}
+	for _, fc := range chains {
+		if fc.Chain[0] == model.TargetBlock {
+			addBlock()
 		}
 		out = append(out, obj{
 			"type": "selector", "tag": fc.Tag, "outbounds": fc.Chain, "default": fc.Chain[0],
 			"interrupt_exist_connections": true,
+		})
+	}
+	for _, sc := range subChains {
+		if sc.Members[0] == model.TargetBlock {
+			addBlock()
+		}
+		out = append(out, obj{
+			"type": "selector", "tag": sc.Tag, "outbounds": sc.Members, "default": sc.Members[0],
+			"interrupt_exist_connections": false,
 		})
 	}
 	return out
@@ -490,6 +559,9 @@ func clientClasses(c *model.Config) []string {
 	classes := []string{classOff}
 	for _, cn := range c.Connections {
 		classes = append(classes, classFull+cn.ID)
+	}
+	for _, s := range c.Subscriptions {
+		classes = append(classes, classFull+s.ID)
 	}
 	return append(classes, classSplit)
 }

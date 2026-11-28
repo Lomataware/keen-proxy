@@ -1,0 +1,168 @@
+package subscription
+
+import (
+	"context"
+	"encoding/base64"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+const vlessLink = "vless://11111111-2222-3333-4444-555555555555@example.com:443?security=tls&sni=example.com&type=tcp#Server%20One"
+const trojanLink = "trojan://password@example.net:443?security=tls#Server%20Two"
+
+func TestParsePlainLinks(t *testing.T) {
+	body := "# provider banner\n" + vlessLink + "\n\n" + trojanLink + "\n// comment\nnot a link\n"
+	servers, err := Parse([]byte(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(servers) != 2 {
+		t.Fatalf("got %d servers, want 2", len(servers))
+	}
+	if servers[0].Name != "Server One" || servers[0].Link != vlessLink {
+		t.Errorf("first server: %+v", servers[0])
+	}
+	if servers[1].Name != "Server Two" {
+		t.Errorf("second server: %+v", servers[1])
+	}
+}
+
+func TestParseBase64(t *testing.T) {
+	list := vlessLink + "\n" + trojanLink + "\n"
+	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
+		body := enc.EncodeToString([]byte(list))
+		servers, err := Parse([]byte(body))
+		if err != nil {
+			t.Fatalf("%v: %v", enc, err)
+		}
+		if len(servers) != 2 {
+			t.Fatalf("%v: got %d servers", enc, len(servers))
+		}
+	}
+}
+
+func TestParseDeduplicates(t *testing.T) {
+	renamed := strings.Replace(vlessLink, "#Server%20One", "#Renamed", 1)
+	servers, err := Parse([]byte(vlessLink + "\n" + renamed + "\n" + trojanLink))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(servers) != 2 {
+		t.Fatalf("rename must not create a second server, got %d", len(servers))
+	}
+}
+
+func TestParseSingBoxJSON(t *testing.T) {
+	body := `{"outbounds":[
+		{"type":"vless","tag":"Node A","server":"a.example","server_port":443,"uuid":"11111111-2222-3333-4444-555555555555"},
+		{"type":"selector","tag":"auto","outbounds":["Node A"]},
+		{"type":"direct","tag":"direct"},
+		{"type":"shadowsocks","tag":"Node B","server":"b.example","server_port":8388,"method":"aes-128-gcm","password":"x"}
+	]}`
+	servers, err := Parse([]byte(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(servers) != 2 {
+		t.Fatalf("got %d servers, want 2 (groups excluded)", len(servers))
+	}
+	if servers[0].Name != "Node A" || servers[0].Link != "" {
+		t.Errorf("first: %+v", servers[0])
+	}
+	if _, tagged := servers[0].Outbound["tag"]; tagged {
+		t.Error("tag must be stripped; the compiler assigns it from the connection ID")
+	}
+}
+
+func TestParseBareArray(t *testing.T) {
+	body := `[{"type":"trojan","tag":"T","server":"t.example","server_port":443,"password":"p"}]`
+	servers, err := Parse([]byte(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(servers) != 1 || servers[0].Name != "T" {
+		t.Fatalf("got %+v", servers)
+	}
+}
+
+func TestParseRejectsEmptyAndClash(t *testing.T) {
+	if _, err := Parse([]byte("   ")); err == nil {
+		t.Error("empty body accepted")
+	}
+	if _, err := Parse([]byte("proxies:\n  - name: x")); err == nil {
+		t.Error("Clash YAML accepted")
+	}
+	if _, err := Parse([]byte("no links here")); err == nil {
+		t.Error("body without links accepted")
+	}
+	_, err := Parse([]byte("<!DOCTYPE html><html><body>login</body></html>"))
+	if err == nil || !strings.Contains(err.Error(), "web page") {
+		t.Errorf("HTML page: %v", err)
+	}
+}
+
+func TestFingerprintStableAcrossRenames(t *testing.T) {
+	a := Server{Link: vlessLink}
+	b := Server{Link: strings.Replace(vlessLink, "#Server%20One", "#Other", 1)}
+	if a.Fingerprint() != b.Fingerprint() {
+		t.Error("fragment rename changed the fingerprint")
+	}
+	c := Server{Link: strings.Replace(vlessLink, "example.com:443", "example.com:8443", 1)}
+	if a.Fingerprint() == c.Fingerprint() {
+		t.Error("port change kept the fingerprint")
+	}
+}
+
+func TestParseUserinfo(t *testing.T) {
+	u := ParseUserinfo("upload=100; download=200; total=1000; expire=1700000000")
+	if u == nil || u.Upload != 100 || u.Download != 200 || u.Total != 1000 || u.Expire != 1700000000 {
+		t.Fatalf("got %+v", u)
+	}
+	if ParseUserinfo("") != nil {
+		t.Error("empty header parsed")
+	}
+	if ParseUserinfo("garbage") != nil {
+		t.Error("unrecognized header parsed")
+	}
+	partial := ParseUserinfo("download=5; total=10")
+	if partial == nil || partial.Download != 5 || partial.Upload != -1 {
+		t.Fatalf("partial: %+v", partial)
+	}
+}
+
+func TestFetch(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("User-Agent") == "" {
+			t.Error("missing User-Agent")
+		}
+		w.Header().Set("subscription-userinfo", "upload=1; download=2; total=3")
+		w.Write([]byte(base64.StdEncoding.EncodeToString([]byte(vlessLink))))
+	}))
+	defer srv.Close()
+	body, ui, err := Fetch(context.Background(), srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ui == nil || ui.Total != 3 {
+		t.Fatalf("userinfo: %+v", ui)
+	}
+	servers, err := Parse(body)
+	if err != nil || len(servers) != 1 {
+		t.Fatalf("parse: %v %d", err, len(servers))
+	}
+}
+
+func TestFetchErrors(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "nope", http.StatusForbidden)
+	}))
+	defer srv.Close()
+	if _, _, err := Fetch(context.Background(), srv.URL); err == nil {
+		t.Error("HTTP 403 accepted")
+	}
+	if _, _, err := Fetch(context.Background(), "ftp://example.com"); err == nil {
+		t.Error("non-HTTP scheme accepted")
+	}
+}

@@ -34,6 +34,7 @@ export const session = reactive({ trusted: false, network: '', ip: '' })
 // would make an untouched older config differ from the saved baseline.
 export function normalize(c: Config): Config {
   c.connections ??= []
+  c.subscriptions ??= []
   c.groups ??= []
   c.networks ??= []
   c.clients ??= []
@@ -148,10 +149,11 @@ export const store = {
   },
 }
 
-// Route choices include configured connections and built-in actions.
+// Route choices include configured connections, subscriptions, and built-in actions.
 export const targets = computed(() => {
-  const conns = (state.config?.connections ?? []).map((c) => ({ label: c.name || c.id, value: c.id }))
-  return [...conns, { label: t('target.direct'), value: 'direct' }, { label: t('target.block'), value: 'block' }]
+  const conns = (state.config?.connections ?? []).filter((c) => !c.subscription).map((c) => ({ label: c.name || c.id, value: c.id }))
+  const subs = (state.config?.subscriptions ?? []).map((s) => ({ label: s.name || s.id, value: s.id }))
+  return [...conns, ...subs, { label: t('target.direct'), value: 'direct' }, { label: t('target.block'), value: 'block' }]
 })
 
 // Resolve built-in and configured targets, preserving unknown IDs for display.
@@ -160,23 +162,35 @@ export function targetLabel(id: string | undefined): string {
   if (id === 'direct') return t('target.direct')
   if (id === 'block') return t('target.block')
   const c = state.config?.connections?.find((x) => x.id === id)
-  return c ? c.name || c.id : id
+  if (c) return c.name || c.id
+  const s = state.config?.subscriptions?.find((x) => x.id === id)
+  return s ? s.name || s.id : id
 }
 
 function connectionChoice(id: string, name: string, disabled: boolean) {
   return { value: id, label: disabled ? t('groups.disabledChoice', { name }) : name }
 }
 
-// New choices exclude disabled profiles. The current reference stays visible and labeled.
+// New choices exclude disabled profiles and subscription members, which are
+// managed on the Subscriptions screen. The current reference stays visible.
 export function selectableConnections(current?: string | null) {
   return (state.config?.connections ?? [])
+    .filter((connection) => !connection.subscription || connection.id === current)
     .filter((connection) => !connection.disabled || connection.id === current)
     .map((connection) => connectionChoice(connection.id, connection.name || connection.id, !!connection.disabled))
+}
+
+// Subscription choices for routing targets; disabled feeds stay visible when referenced.
+export function selectableSubscriptions(current?: string | null) {
+  return (state.config?.subscriptions ?? [])
+    .filter((sub) => !sub.disabled || sub.id === current)
+    .map((sub) => connectionChoice(sub.id, sub.name || sub.id, !!sub.disabled))
 }
 
 export function selectableTargets(current?: string | null) {
   return [
     ...selectableConnections(current),
+    ...selectableSubscriptions(current),
     { label: t('target.direct'), value: 'direct' },
     { label: t('target.block'), value: 'block' },
   ]

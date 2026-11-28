@@ -1,0 +1,47 @@
+# Subscription templates for the subscriptions section of config.yaml.
+# A subscription downloads a server feed (base64 link list, plain link list,
+# or sing-box JSON outbounds) and materializes its servers as connections
+# carrying the subscription marker. Groups, networks, clients, and DNS route
+# through the subscription ID; the daemon picks the active server at runtime.
+subscriptions:
+  - id: provider
+    name: My VPN provider
+    url: "https://provider.example/sub/REPLACE_WITH_TOKEN"
+    # auto: the member with the best probe latency carries new connections.
+    # manual: only the selected member is used.
+    mode: auto
+    # Periodic refresh; the feed also refreshes when its tunnel fails and
+    # from the panel button. Changed lists apply once no live connection
+    # would be dropped, so calls and streams survive updates.
+    auto_update: true
+    refresh_interval: 600
+
+  - id: backup-feed
+    name: Backup provider
+    url: "https://backup.example/api/v1/client/subscribe?token=REPLACE"
+    mode: manual
+    # selected must name a member connection below.
+    selected: backup-feed-3f2a1b9c8d7e4f01
+    auto_update: false
+
+# Materialized members are ordinary connections owned by the feed. Refresh
+# replaces only connections with the matching subscription marker; disabled
+# flags survive. Do not edit member links by hand: the next refresh overwrites
+# them. Members cannot carry their own fallback.
+connections:
+  - id: backup-feed-3f2a1b9c8d7e4f01
+    name: Amsterdam · VLESS
+    type: link
+    link: "vless://UUID@203.0.113.40:443?security=tls&sni=cdn.example.net#Amsterdam"
+    subscription: backup-feed
+  - id: backup-feed-9c8d7e4f013f2a1b
+    name: Frankfurt · Trojan
+    type: link
+    link: "trojan://PASSWORD@203.0.113.41:443?security=tls#Frankfurt"
+    subscription: backup-feed
+
+# Route selected sites through the whole subscription.
+groups:
+  - name: Messengers
+    target: provider
+    entries: ["discord.com", "discord.gg"]

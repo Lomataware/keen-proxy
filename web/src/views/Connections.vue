@@ -44,7 +44,8 @@ const dialog = useDialog()
 const message = useMessage()
 const { t, locale } = useI18n()
 const cfg = computed(() => store.state.config!)
-const list = computed(() => cfg.value.connections!)
+// Subscription members are managed on the Subscriptions screen.
+const list = computed(() => cfg.value.connections!.filter((c) => !c.subscription))
 const { snap, byTag } = useStats(3000, true)
 
 const tab = ref(list.value[0]?.id ?? 'direct')

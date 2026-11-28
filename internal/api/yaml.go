@@ -56,6 +56,9 @@ func (s *Server) yamlExport(w http.ResponseWriter, r *http.Request) {
 		for i := range cp.Filters.Sources {
 			cp.Filters.Sources[i].URL = "REDACTED"
 		}
+		for i := range cp.Subscriptions {
+			cp.Subscriptions[i].URL = "REDACTED"
+		}
 		for i := range cp.Connections {
 			cn := &cp.Connections[i]
 			cn.Link = "REDACTED"

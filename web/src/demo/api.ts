@@ -1,7 +1,7 @@
 import { catalog, createDemo } from './model.ts'
 import { DEMO_JOURNAL_LIMIT, DEMO_TICK_MS } from './telemetry.ts'
 import { createDemoUpdates, demoRevision } from './updates.ts'
-import type { Config, Connection, JournalKind, LinkPreview, Status, TProxyReadiness, UpdatePreferences, UpdateSelection } from '../types'
+import type { Config, Connection, JournalKind, LinkPreview, Status, SubscriptionPreview, TProxyReadiness, UpdatePreferences, UpdateSelection } from '../types'
 import type { KernelFeature, KernelModuleDiagnostics, RouterInterface } from '../types'
 import type { ResourceExport, ResourceFormat, ResourceList, ResourcePreview } from '../resourceExchange'
 
@@ -100,6 +100,8 @@ export const api = {
     { name: 'wg0', up: false },
   ],
   parseLink: async (link: string) => parseLink(link),
+  subscriptionPreview: async (_url: string): Promise<SubscriptionPreview> => { throw new Error('Subscription preview requires the router backend.') },
+  subscriptionRefresh: async (_id: string, _force = false) => ({ ok: true }),
   importAmnezia: async (_uri: string): Promise<{ profiles: Connection[] }> => { throw new Error('amnezia_demo_unavailable') },
   stats: async (series = false) => demo.stats(series),
   hosts: async (tag: string, q = '', limit = 200) => {
@@ -123,9 +125,10 @@ export const api = {
     for (const db of config.geoip.databases) if (db.url) db.url = 'REDACTED'
     if (config.failover) config.failover.url = 'REDACTED'
     for (const source of config.filters?.sources ?? []) source.url = 'REDACTED'
+    for (const sub of config.subscriptions ?? []) sub.url = 'REDACTED'
     for (const group of config.groups ?? []) delete group.disabled_entries
-    config.connections = config.connections?.map(({ id, name, type, disabled, fallback }) => ({
-      id, name, type, disabled, fallback, link: 'REDACTED',
+    config.connections = config.connections?.map(({ id, name, type, disabled, fallback, subscription }) => ({
+      id, name, type, disabled, fallback, subscription, link: 'REDACTED',
     })) ?? null
 
     // A JSON object is a YAML flow mapping.

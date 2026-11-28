@@ -1,4 +1,4 @@
-import type { Connection, DiagnosticReport, Catalog, FeatureStatus, DNSCheck, Config, GeoLookup, GeoStatus, Device, DomainStatus, Session, HostStat, JournalKind, JournalPage, LinkPreview, StatsSnapshot, Status } from './types'
+import type { Connection, DiagnosticReport, Catalog, FeatureStatus, DNSCheck, Config, GeoLookup, GeoStatus, Device, DomainStatus, Session, HostStat, JournalKind, JournalPage, LinkPreview, StatsSnapshot, Status, SubscriptionPreview } from './types'
 import type { TProxyReadiness, UpdatePreferences, UpdateSelection, UpdateStatus } from './types'
 import type { KernelFeature, KernelModuleDiagnostics, RouterInterface } from './types'
 import type { ResourceExport, ResourceFormat, ResourceList, ResourcePreview } from './resourceExchange'
@@ -110,6 +110,8 @@ export const api = {
   devices: () => request<Device[]>('GET', '/api/devices'),
   interfaces: () => request<RouterInterface[]>('GET', '/api/interfaces'),
   parseLink: (link: string) => request<LinkPreview>('POST', '/api/links/parse', { link }),
+  subscriptionPreview: (url: string) => request<SubscriptionPreview>('POST', '/api/subscriptions/preview', { url }),
+  subscriptionRefresh: (id: string, force = false) => request<{ ok: boolean }>('POST', '/api/subscriptions/refresh', { id, force }),
   importAmnezia: (uri: string) => request<{ profiles: Connection[] }>('POST', '/api/amnezia/import', { uri }),
   stats: (series = false) => request<StatsSnapshot>('GET', `/api/stats${series ? '?series=1' : ''}`),
   hosts: (tag: string, q = '', limit = 200) =>

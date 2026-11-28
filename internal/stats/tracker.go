@@ -323,6 +323,20 @@ func (t *Tracker) Snapshot(withSeries bool) Snapshot {
 	return snap
 }
 
+// ActiveCount counts live connections, ignoring resolved outbound tags in
+// exclude. The daemon uses it to find idle windows before engine restarts.
+func (t *Tracker) ActiveCount(exclude map[string]bool) int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	n := 0
+	for c := range t.active {
+		if !exclude[c.out.tag] {
+			n++
+		}
+	}
+	return n
+}
+
 // Hosts returns the busiest filtered hosts for one outbound and the number of
 // hosts matching the query before the limit, so callers can tell whether more exist.
 func (t *Tracker) Hosts(tag, query string, limit int) (list []Host, total int) {

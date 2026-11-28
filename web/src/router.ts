@@ -9,6 +9,7 @@ export const routes = [
   { path: '/lists/geoip', name: 'geoip', component: () => import('./views/GeoIP.vue'), meta: { title: 'nav.geoip' } },
   { path: '/lists/groups', name: 'groups', component: () => import('./views/Groups.vue'), meta: { title: 'nav.whitelist' } },
   { path: '/network/connections', name: 'connections', component: () => import('./views/Connections.vue'), meta: { title: 'nav.connections' } },
+  { path: '/network/subscriptions', name: 'subscriptions', component: () => import('./views/Subscriptions.vue'), meta: { title: 'nav.subscriptions' } },
   { path: '/network/clients', name: 'clients', component: () => import('./views/Clients.vue'), meta: { title: 'nav.clients' } },
   { path: '/service/journal', name: 'journal', component: () => import('./views/Journal.vue'), meta: { title: 'nav.journal' } },
   { path:'/service/diagnostics',name:'diagnostics',component:()=>import('./views/Diagnostics.vue'),meta:{title:'ui.diagnostics'} },

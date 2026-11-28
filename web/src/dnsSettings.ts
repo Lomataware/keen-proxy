@@ -1,5 +1,5 @@
 import { connectionChain } from './connectionDraft.ts'
-import type { Connection, DNSConfig } from './types'
+import type { Connection, DNSConfig, Subscription } from './types'
 
 // Keep in sync with raw tunnel types accepted by internal/model/features.go.
 const rawDNSTunnelTypes = [
@@ -8,8 +8,10 @@ const rawDNSTunnelTypes = [
 ]
 
 // A named raw outbound must be a tunnel even when built-in Direct is allowed.
-export function dnsTunnelError(connections: Connection[], id: string, failure: DNSConfig['failure']): string | undefined {
-  const chain = connectionChain(connections, id)
+// Subscription targets expand to their member connections.
+export function dnsTunnelError(connections: Connection[], id: string, failure: DNSConfig['failure'], subscriptions: Subscription[] = []): string | undefined {
+  const sub = subscriptions.find(s => s.id === id)
+  const chain = sub ? connections.filter(c => c.subscription === id).map(c => c.id) : connectionChain(connections, id)
   for (const member of chain) {
     const connection = connections.find(c => c.id === member)
     if (connection?.type !== 'singbox') continue
@@ -19,17 +21,17 @@ export function dnsTunnelError(connections: Connection[], id: string, failure: D
       return `dns.connection: raw type ${JSON.stringify(type)} does not guarantee a tunnel`
     }
   }
-  if (!connections.some(connection => connection.id === id)) {
+  if (!connections.some(connection => connection.id === id) && !sub) {
     return `dns.connection: unknown connection ${JSON.stringify(id)}`
   }
-  if (failure !== 'direct' && chain.includes('direct')) {
+  if (!sub && failure !== 'direct' && chain.includes('direct')) {
     return 'dns: strict forbids direct in the connection chain'
   }
 }
 
 // The picker permits explicit Direct fallback; automatic defaults can require a stricter policy.
-export function dnsTunnelChoices<T extends { value: string }>(choices: T[], connections: Connection[], failure: DNSConfig['failure'] = 'direct'): T[] {
-  return choices.filter(choice => !dnsTunnelError(connections, choice.value, failure))
+export function dnsTunnelChoices<T extends { value: string }>(choices: T[], connections: Connection[], failure: DNSConfig['failure'] = 'direct', subscriptions: Subscription[] = []): T[] {
+  return choices.filter(choice => !dnsTunnelError(connections, choice.value, failure, subscriptions))
 }
 
 // Keep existing resolver lists usable until the operator changes their order or contents.

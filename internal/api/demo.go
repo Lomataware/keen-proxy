@@ -133,6 +133,7 @@ func (d *Demo) Status(context.Context) daemon.Status {
 			st.Health[m] = h
 		}
 	}
+	st.Subscriptions = d.demoSubscriptions()
 	return st
 }
 
@@ -184,6 +185,16 @@ func (d *Demo) demoHosts(tag string) []string {
 func demoActive(cfg *model.Config, target string) string {
 	if target == model.TargetDirect || target == model.TargetBlock {
 		return target
+	}
+	if s := cfg.SubscriptionByID(target); s != nil {
+		members := cfg.ActiveSubscriptionMembers(s.ID)
+		if s.Disabled || len(members) == 0 {
+			return model.TargetBlock
+		}
+		if s.Mode == model.SubscriptionManual && slices.Contains(members, s.Selected) {
+			return s.Selected
+		}
+		return members[0]
 	}
 	chain := cfg.ActiveChain(target)
 	if len(cfg.Connections) > 0 && cfg.Connections[0].ID == target && !cfg.Connections[0].Disabled && len(chain) > 1 {

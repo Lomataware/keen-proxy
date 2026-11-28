@@ -47,6 +47,12 @@ func (f *fakeDaemon) Apply(_ context.Context, c *model.Config) error {
 	return nil
 }
 func (f *fakeDaemon) Status(context.Context) daemon.Status { return daemon.Status{Mode: "redirect"} }
+func (f *fakeDaemon) RefreshSubscription(_ context.Context, id string, _ bool) error {
+	if f.cfg.SubscriptionByID(id) == nil {
+		return errors.New("unknown subscription")
+	}
+	return nil
+}
 func (f *fakeDaemon) Devices() []daemon.Device {
 	return []daemon.Device{{MAC: "aa:bb:cc:dd:ee:ff", IP: "192.168.7.10"}}
 }

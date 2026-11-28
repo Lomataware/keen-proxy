@@ -39,6 +39,61 @@ export interface Connection {
   endpoint?: Record<string, unknown>
   // Immediate fallback: another connection ID or direct.
   fallback?: string
+  // Owner subscription ID; member connections are managed on the Subscriptions screen.
+  subscription?: string
+}
+
+// Subscription selection mode: best-latency automatic or a fixed manual server.
+export type SubscriptionMode = 'auto' | 'manual'
+
+// Remote server feed materialized into connections carrying Connection.subscription.
+export interface Subscription {
+  id: string
+  name: string
+  url: string
+  disabled?: boolean
+  mode: SubscriptionMode
+  // Member connection ID used in manual mode.
+  selected?: string
+  auto_update: boolean
+  // Periodic refresh cadence in seconds; the backend defaults unset values.
+  refresh_interval?: number
+}
+
+// Traffic accounting published by the provider in subscription-userinfo.
+export interface SubscriptionUserinfo {
+  upload: number
+  download: number
+  total: number
+  expire: number
+}
+
+// Runtime feed state and selection reported by /api/status.
+export interface SubscriptionInfo {
+  active: string
+  members: string[]
+  last_check?: string
+  last_updated?: string
+  error?: string
+  userinfo?: SubscriptionUserinfo | null
+  pending: boolean
+  pending_since?: string
+  pending_reason?: string
+  next_check?: string
+}
+
+// One server of a subscription preview, before it enters the draft.
+export interface SubscriptionPreviewServer {
+  name: string
+  type: ConnType
+  protocol: string
+  server: string
+  port?: number
+}
+
+export interface SubscriptionPreview {
+  servers: SubscriptionPreviewServer[]
+  userinfo?: SubscriptionUserinfo | null
 }
 
 // Route group containing explicit domain/address entries or country selectors.
@@ -97,6 +152,7 @@ export interface Config {
   geoip: GeoIPConfig
   failover?: { url: string; interval: number; down_after: number; up_after: number }
   connections: Connection[] | null
+  subscriptions?: Subscription[] | null
   groups: Group[] | null
   local_presets?: LocalPreset[]
   networks: Network[] | null
@@ -166,6 +222,8 @@ export interface Status {
   failover?: Record<string, { active: string; chain: string[] }> | null
   // Latest HTTP probe through each connection; does not verify HTTPS or DNS.
   health?: Record<string, { ok: boolean; checked: string; since: string; latency_ms: number; error?: string }> | null
+  // Feed state and runtime selection per subscription ID.
+  subscriptions?: Record<string, SubscriptionInfo> | null
 }
 
 // Discovered LAN device and its resolved client/routing identity.

@@ -80,6 +80,9 @@ func (d *Daemon) dnsDial(id string) func(context.Context, string, string) (net.C
 		tag := id
 		cfg := d.live.Load()
 		if cfg != nil {
+			if cfg.SubscriptionByID(id) != nil {
+				tag = compile.SubscriptionTagPrefix + id
+			}
 			for _, cn := range cfg.Connections {
 				if cn.ID == id && (cn.Fallback != "" || cn.Disabled) {
 					tag = compile.FailoverTagPrefix + id

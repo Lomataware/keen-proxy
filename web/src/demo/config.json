@@ -56,6 +56,30 @@
       "name": "Germany Shadowsocks",
       "type": "link",
       "link": "ss://YWVzLTEyOC1nY206ZGVtby1wYXNz@203.0.113.30:8388#DE"
+    },
+    {
+      "id": "sub-demo-a1",
+      "name": "Amsterdam · VLESS",
+      "type": "link",
+      "link": "vless://11111111-2222-3333-4444-555555555555@203.0.113.40:443?security=tls&sni=cdn.example.net#Amsterdam",
+      "subscription": "sub-demo"
+    },
+    {
+      "id": "sub-demo-b2",
+      "name": "Frankfurt · Trojan",
+      "type": "link",
+      "link": "trojan://demo-pass@203.0.113.41:443?security=tls#Frankfurt",
+      "subscription": "sub-demo"
+    }
+  ],
+  "subscriptions": [
+    {
+      "id": "sub-demo",
+      "name": "Demo VPN feed",
+      "url": "https://provider.example/sub/demo-token",
+      "mode": "auto",
+      "auto_update": true,
+      "refresh_interval": 600
     }
   ],
   "groups": [
@@ -112,6 +136,15 @@
       ],
       "except": true,
       "entries": []
+    },
+    {
+      "name": "Messengers",
+      "target": "sub-demo",
+      "entries": [
+        "discord.com",
+        "discord.gg",
+        "telegram.org"
+      ]
     }
   ],
   "networks": [

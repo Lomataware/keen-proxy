@@ -79,7 +79,9 @@ function snapshot(config: Config, frame: number, epoch: number, series: boolean)
 
 function routeEntry(frame: number, epoch: number, config: Config, lookupGeo: (ip: string) => GeoLookup): JournalEntry {
   const candidates = tags(config)
-  const destination = destinations[Math.floor(frame / candidates.length) % destinations.length]!
+  // Destination cycling stays independent of the profile count so adding
+  // connections does not reshape the seeded journal.
+  const destination = destinations[frame % destinations.length]!
   const geo = lookupGeo(destination.ip)
   const routed = simulatedRoute(config, destination.host, geo.country, geo.categories, destination.ip)
   const preferred = candidates[frame % candidates.length] ?? 'direct'

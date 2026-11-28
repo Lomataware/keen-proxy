@@ -97,7 +97,9 @@ function validateDNSUpstreams({ upstreams, bootstrap, route }: Config['dns']) {
 function validate(config: Config) {
   const ids = (config.connections ?? []).map(c => c.id)
   if (new Set(ids).size !== ids.length || ids.some(id => !id)) throw new Error('Connection IDs must be non-empty and unique')
-  const targets = new Set([...ids, 'direct', 'block'])
+  const subIds = (config.subscriptions ?? []).map(s => s.id)
+  if (new Set(subIds).size !== subIds.length || subIds.some(id => !id || ids.includes(id))) throw new Error('Subscription IDs must be unique and distinct from connections')
+  const targets = new Set([...ids, ...subIds, 'direct', 'block'])
   for (const group of config.groups ?? []) {
     if (!targets.has(group.target)) throw new Error('Unknown group target')
     for (const entry of group.entries ?? []) {
@@ -110,7 +112,7 @@ function validate(config: Config) {
   }
   const { route, connection, failure } = config.dns
   if (route === 'connection') {
-    const error = dnsTunnelError(config.connections ?? [], connection ?? '', failure)
+    const error = dnsTunnelError(config.connections ?? [], connection ?? '', failure, config.subscriptions ?? [])
     if (error) throw new Error(error)
   }
   validateDNSUpstreams(config.dns)
@@ -316,6 +318,17 @@ function failover(saved: Config): Status['failover'] {
 // Derive summary counts and health from the synthetic applied configuration.
 function status(saved: Config, started: string): Status {
   const active = (saved.connections ?? []).filter(connection => !connection.disabled)
+  const subscriptions = Object.fromEntries((saved.subscriptions ?? []).map(s => {
+    const members = active.filter(c => c.subscription === s.id).map(c => c.id)
+    const selected = s.mode === 'manual' && s.selected && members.includes(s.selected) ? s.selected : members[0]
+    return [s.id, {
+      active: s.disabled ? 'block' : selected ?? 'block',
+      members: s.disabled || !members.length ? ['block'] : members,
+      last_check: started, last_updated: started, pending: false,
+      next_check: s.auto_update && !s.disabled ? new Date(Date.now() + (s.refresh_interval ?? 600) * 1000).toISOString() : undefined,
+      userinfo: { upload: 12 * 2 ** 30, download: 47 * 2 ** 30, total: 200 * 2 ** 30, expire: Math.floor(Date.now() / 1000) + 30 * 86400 },
+    }]
+  }))
   return {
     started, mode: saved.intercept.mode, sources: 2, connections: saved.connections?.length ?? 0,
     groups: saved.groups?.length ?? 0, entries: (saved.groups ?? []).reduce((n, g) => n + g.entries.length, 0),
@@ -323,5 +336,6 @@ function status(saved: Config, started: string): Status {
     geoip: geoSummary(saved, started), conn_countries: { fi: 'FI', nl: 'NL', de: 'DE' },
     failover: failover(saved),
     health: Object.fromEntries(active.map(connection => [connection.id, { ok: true, checked: new Date().toISOString(), since: started, latency_ms: 42 }])),
+    subscriptions,
   }
 }

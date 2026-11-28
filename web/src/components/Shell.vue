@@ -64,6 +64,7 @@ const secondary = computed(() =>
     : route.path.startsWith('/network')
       ? [
           { to: '/network/connections', label: t('nav.connections') },
+          { to: '/network/subscriptions', label: t('nav.subscriptions') },
           { to: '/network/clients', label: t('nav.clients') },
         ]
       : [],

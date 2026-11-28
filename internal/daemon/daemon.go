@@ -90,15 +90,15 @@ type Daemon struct {
 	route        netfilter.TProxyRoute
 	routeRelease func() error // non-nil while a TPROXY policy route is acquired
 
-	plan         netfilter.Plan
-	planOn       bool
-	planPending  bool // installation failed after the plan and its dependencies were prepared
-	neighbors    map[string]netip.Addr
-	deviceNames  map[string]cachedDeviceName
-	started      time.Time
-	restored     int // number of watchdog firewall restorations
-	stats        *stats.Tracker
-	geo          geoState
+	plan        netfilter.Plan
+	planOn      bool
+	planPending bool // installation failed after the plan and its dependencies were prepared
+	neighbors   map[string]netip.Addr
+	deviceNames map[string]cachedDeviceName
+	started     time.Time
+	restored    int // number of watchdog firewall restorations
+	stats       *stats.Tracker
+	geo         geoState
 
 	neighborUpdatePending bool // a failed compile may have written only some rule-sets
 
@@ -126,6 +126,10 @@ type Daemon struct {
 	active  map[string]string
 	health  map[string]*health
 	allDown map[string]bool
+	// Subscription selectors and feed state (see subscriptions.go).
+	subChains []compile.SubscriptionChain
+	subs      map[string]*subState
+	subWake   chan struct{}
 }
 
 // New creates a daemon with default paths and in-memory journals when omitted.
@@ -155,6 +159,7 @@ func New(opt Options) *Daemon {
 	d := &Daemon{
 		domains: domaincache.New(time.Now), domainSlots: make(chan struct{}, 4), opt: opt, log: opt.Log, stats: stats.NewTracker(), journals: opt.Journals,
 		active: map[string]string{}, health: map[string]*health{}, allDown: map[string]bool{},
+		subs: map[string]*subState{}, subWake: make(chan struct{}, 1),
 	}
 	d.tproxyProbe = opt.Firewall.TProxyReadiness
 	d.moduleDiagnostics = opt.Firewall.KernelModuleDiagnostics
@@ -206,6 +211,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	if ctx.Err() == nil {
 		go d.runGeoUpdates(ctx)
 		go d.runFailover(ctx)
+		go d.runSubscriptions(ctx)
 		go d.runDomains(ctx)
 		go d.runFilterUpdates(ctx)
 		go d.runDeviceNames(ctx)
@@ -402,6 +408,7 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 		// New or re-enabled databases download without waiting for the next check.
 		d.wakeGeo()
 	}
+	d.wakeSubs()
 	go d.refreshConnCountries(context.Background())
 	return nil
 }
@@ -783,6 +790,8 @@ func (d *Daemon) compileLocked() (compile.Output, error) {
 	}
 	d.serverHosts = out.ServerHosts
 	d.chains = out.Failover
+	d.subChains = out.Subscriptions
+	d.pruneSubsLocked()
 	return out, nil
 }
 
@@ -859,6 +868,8 @@ type Status struct {
 	Failover map[string]FailoverInfo `json:"failover"`
 	// Health maps connection IDs to their latest probe results.
 	Health map[string]ConnHealth `json:"health"`
+	// Subscriptions maps subscription IDs to feed state and runtime selection.
+	Subscriptions map[string]SubscriptionInfo `json:"subscriptions,omitempty"`
 }
 
 // Status snapshots runtime health under d.mu and checks active firewall entry jumps.
@@ -884,6 +895,7 @@ func (d *Daemon) Status(ctx context.Context) Status {
 	st.GeoIP = d.geoInfoLocked()
 	st.ConnCountries = d.geo.conns
 	st.Failover, st.Health = d.failoverInfoLocked()
+	st.Subscriptions = d.subscriptionInfoLocked()
 	return st
 }
 

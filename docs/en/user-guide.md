@@ -142,11 +142,36 @@ For a link listing several IP addresses on the same port, import selects the fir
 
 When certificate verification is enabled, `custom_sni` must match the exported `hostname` (case and a trailing dot are ignored). The native TLS schema cannot transmit one SNI while verifying a different hostname; such profiles are rejected rather than authenticating the wrong identity. This does not automatically disable verification.
 
+### Subscriptions { #subscriptions }
+
+Open **Network → Subscriptions** to add a provider feed instead of pasting individual links. A subscription URL may return a base64-encoded link list, a plain link list, or sing-box JSON outbounds; Clash YAML is not supported. **Preview** downloads the feed and lists its servers without changing the configuration. Saving the subscription updates the shared draft; **Apply** activates it and the daemon downloads the servers.
+
+Each parsed server becomes a regular connection marked with its subscription. Routing groups, networks, devices, and the DNS tunnel target the subscription ID as a whole; the member list is managed on the subscription screen, where individual servers can be disabled. Members cannot carry their own fallback.
+
+Server selection has two modes:
+
+- **Automatic** routes new connections through the member with the best probe latency. A switch requires a clear improvement (roughly twice as fast, at least 50 ms), so close servers do not flap. When the active member fails beyond the failover `down_after`, traffic moves to the best responsive member.
+- **Manual** routes through the selected server only. Changing the selection switches the exit at runtime without restarting the core.
+
+Auto-update combines three triggers: a periodic refresh (`refresh_interval`, default 600 s), a refresh when every member of a subscription used by routing stays down, and the panel **Refresh** button. A changed server list is staged and applied once no active connection would be dropped, so Discord calls, AI chats, and streams survive updates; the panel shows the pending update and an **Apply now** action to override the wait. When every member is already down, only unrelated traffic delays the restart. Identical feeds and provider-side renames do not restart the core. If a manual selection's endpoint disappears, the daemon remaps it by address and port, or falls back to automatic mode.
+
+```yaml
+subscriptions:
+  - id: provider
+    name: My VPN provider
+    url: "https://provider.example/sub/REPLACE_WITH_TOKEN"
+    mode: auto
+    auto_update: true
+    refresh_interval: 600
+```
+
+See `examples/subscriptions.yaml` for a manual-mode feed with materialized members. Subscription URLs contain provider tokens: support exports and journal masking redact them.
+
 
 
 ## 3. Add a routing group
 
-Open **Rules → Whitelist**. Create a group, name it, select its target connection (or **Direct**/**Block**), and add domains or addresses. For example, direct `work.example.com` to the Netherlands profile. Review imported entries before confirming; country selectors express broader policies.
+Open **Rules → Whitelist**. Create a group, name it, select its target connection or subscription (or **Direct**/**Block**), and add domains or addresses. For example, direct `work.example.com` to the Netherlands profile. Review imported entries before confirming; country selectors express broader policies.
 
 Use `ru`, `.ru`, or `*.ru` to match the entire `.ru` domain suffix. All three match `ru` itself and names such as `example.ru`, but not `guru` or `example.ru.com`. This matches domain names, not the country of an IP address.
 The entry editor shows which entire zones will match before you save the draft. A single label consisting only of digits (such as `10`) is not a valid suffix; enter a full IP address or CIDR prefix to match by address.

@@ -41,7 +41,7 @@ test('demo API drives the UI without HTTP or EventSource operations', async () =
     assert.equal((await api.validateConfig(config)).ok, true)
     assert.equal((await api.devices()).length, 4)
     const status = await api.status()
-    assert.equal(status.connections, 3)
+    assert.equal(status.connections, 5)
     assert.equal(status.build?.version, demoVersion())
     assert.equal(status.build?.version, (await api.updates()).current)
     assert.equal(status.build?.revision, demoRevision(status.build?.version ?? ''))
@@ -323,11 +323,13 @@ test('demo support YAML removes protocol payloads and other sensitive fields wit
 
   const support = await readConfigExport(true)
   assert.equal(support.redacted, true)
-  assert.deepEqual(support.connections, applied.connections!.map(({ id, name, type, disabled, fallback }) => ({
+  assert.deepEqual(support.connections, applied.connections!.map(({ id, name, type, disabled, fallback, subscription }) => ({
     id, name, type, link: 'REDACTED',
     ...(disabled === undefined ? {} : { disabled }),
     ...(fallback === undefined ? {} : { fallback }),
+    ...(subscription === undefined ? {} : { subscription }),
   })))
+  assert.deepEqual(support.subscriptions, applied.subscriptions!.map(s => ({ ...s, url: 'REDACTED' })))
   assert.deepEqual(support.dns.upstreams, ['REDACTED'])
   assert.equal(Object.hasOwn(support.dns, 'bypass_sources'), false)
   assert.equal(support.geoip.url, 'REDACTED')

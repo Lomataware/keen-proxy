@@ -46,19 +46,20 @@ const (
 
 // Config is the persisted schema shared by the compiler, daemon, and API.
 type Config struct {
-	SchemaVersion int          `yaml:"schema_version" json:"schema_version"`
-	System        System       `yaml:"system,omitempty" json:"system,omitempty"`
-	Filters       Filters      `yaml:"filters,omitempty" json:"filters"`
-	API           API          `yaml:"api" json:"api"`
-	LAN           LAN          `yaml:"lan" json:"lan"`
-	DNS           DNS          `yaml:"dns" json:"dns"`
-	Intercept     Intercept    `yaml:"intercept" json:"intercept"`
-	GeoIP         GeoIP        `yaml:"geoip" json:"geoip"`
-	Failover      Failover     `yaml:"failover" json:"failover"`
-	Connections   []Connection `yaml:"connections" json:"connections"`
-	Groups        []Group      `yaml:"groups" json:"groups"`
-	Networks      []Network    `yaml:"networks" json:"networks"`
-	Clients       []Client     `yaml:"clients" json:"clients"`
+	SchemaVersion int            `yaml:"schema_version" json:"schema_version"`
+	System        System         `yaml:"system,omitempty" json:"system,omitempty"`
+	Filters       Filters        `yaml:"filters,omitempty" json:"filters"`
+	API           API            `yaml:"api" json:"api"`
+	LAN           LAN            `yaml:"lan" json:"lan"`
+	DNS           DNS            `yaml:"dns" json:"dns"`
+	Intercept     Intercept      `yaml:"intercept" json:"intercept"`
+	GeoIP         GeoIP          `yaml:"geoip" json:"geoip"`
+	Failover      Failover       `yaml:"failover" json:"failover"`
+	Connections   []Connection   `yaml:"connections" json:"connections"`
+	Subscriptions []Subscription `yaml:"subscriptions,omitempty" json:"subscriptions,omitempty"`
+	Groups        []Group        `yaml:"groups" json:"groups"`
+	Networks      []Network      `yaml:"networks" json:"networks"`
+	Clients       []Client       `yaml:"clients" json:"clients"`
 
 	LocalPresets []LocalPreset `yaml:"local_presets,omitempty" json:"local_presets,omitempty"`
 }
@@ -224,6 +225,10 @@ type Connection struct {
 	// Fallback names another connection or direct. After Failover.DownAfter of
 	// failure, traffic follows this chain to the next available member.
 	Fallback string `yaml:"fallback,omitempty" json:"fallback,omitempty"`
+	// Subscription marks a connection materialized from a subscription feed.
+	// Refresh replaces only connections owned by that subscription; members
+	// cannot carry their own fallback.
+	Subscription string `yaml:"subscription,omitempty" json:"subscription,omitempty"`
 }
 
 // Chain returns a connection and its fallbacks in priority order, or just the
@@ -370,6 +375,7 @@ func (c *Config) Defaults() {
 	if c.Intercept.RouteTable == 0 {
 		c.Intercept.RouteTable = 120
 	}
+	c.defaultsSubscriptions()
 	c.normalizeConnections()
 }
 
@@ -476,6 +482,7 @@ func (c *Config) Validate() error {
 		conns[cn.ID] = true
 		validateConnection(cn, add)
 	}
+	c.validateSubscriptions(add, conns)
 	for i, cn := range c.Connections {
 		where := fmt.Sprintf("connections[%d] %q", i, cn.ID)
 		switch {
@@ -504,7 +511,7 @@ func (c *Config) Validate() error {
 		if t == "" && allowEmpty {
 			return
 		}
-		if t != TargetDirect && t != TargetBlock && !conns[t] {
+		if t != TargetDirect && t != TargetBlock && !conns[t] && !c.subscriptionTarget(t) {
 			add("%s: unknown target %q", where, t)
 		}
 	}
