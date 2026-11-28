@@ -79,6 +79,8 @@ A separate candidate-only AWG run proves traffic and records its memory. It stay
 
 Reports, raw samples, transfer evidence, logs, and build identities are retained under `.agents-work/memory-regression/`. **Memory regression** uploads that comparison evidence even when the job fails. **AWG stress (320 MiB)** uploads its own `awg-stress-<run>-<attempt>` artifact with the same evidence coverage, including failures. **Router builds** uploads no memory evidence. Review the report before changing a threshold or baseline; do not raise a budget merely to make a regression green. A threshold or baseline change requires a separate rationale and before/after measurements.
 
+If AWG stress fails on an individual stream's progress deadline under load, look for `results/stress/stress.artifacts/live-stall.json` in that attempt's artifact. It contains the rejected traffic publication, stream index, and client port mapping. When the RSS sample is available and below the ceiling, it also includes bounded TCP socket snapshots taken before the test stops the client. The snapshots are sequential and do not by themselves identify the cause of the stall.
+
 The fixture runs at the Docker server's native Linux architecture. Results are not an ARM64/MIPS hardware certification, a long-duration leak audit, or a DNS-leak/security guarantee. The gates measure the full daemon with production protocol features but without embedded UI assets; router cross-builds still compile the normal UI-enabled binaries. Public local build entry points do not bypass either gate when Docker is unavailable. The CI-only router targets compile without those gates and are not a local substitute for them.
 
 ### Runtime and conflicting host measurements

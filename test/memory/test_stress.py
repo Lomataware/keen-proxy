@@ -73,6 +73,9 @@ class Echo:
         self.sent = 0
         self.closed = False
 
+    def getsockname(self):
+        return "192.0.2.1", 12345
+
     def send(self, data):
         if self.limit == 0:
             raise BlockingIOError()
@@ -594,6 +597,7 @@ class StressTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertGreater(ordered[0]["verified"], 0)
         self.assertGreater(published[-1]["seq"], published[0]["seq"])
+        self.assertEqual(published[-1]["local_ports"], [12345])
         self.assertFalse(published[-1]["errors"])
 
         bad = Echo(limit=3, corrupt=True)
@@ -724,6 +728,84 @@ class StressTests(unittest.TestCase):
             self.assertFalse(directory.exists())
             self.assertEqual(calls, ["diag"])
 
+    def test_stall_preserves_live_tcp_evidence_before_stopping_the_client(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            output = directory / "result.json"
+            process = Proc()
+            stop = directory / "stop"
+            run_state = {"client": (process, directory / "state.json", stop)}
+            state = live_state(10.0)
+            state["last"][23] = 7.9
+            state["local_ports"] = list(range(40000, 40032))
+            calls = []
+
+            def execute(_fixture, namespace, *args, timeout):
+                calls.append((namespace, process.poll(), stop.exists(), args, timeout))
+                if namespace == "router":
+                    raise subprocess.TimeoutExpired(args, timeout)
+                return f"{namespace}: socket state"
+
+            fixture = type("F", (), {
+                "directory": directory, "client": "client", "router": "router", "wan": "wan",
+                "processes": [("stress", process)], "execute": execute,
+                "failure_snapshot": lambda self: None,
+            })()
+            def body(result):
+                stress.measure_into(result["samples"].setdefault("loaded", []), 0.1, sample,
+                                    lambda: stress.load_observation(state, 10.0, None),
+                                    lambda _: None, ticking())
+
+            with self.assertRaisesRegex(stress.StressError, "stream 23 is not progressing"):
+                stress.guarded(directory, output, scenario.Cleanup(), fixture, run_state, body)
+            capture = json.loads((directory / "live-stall.json").read_text())
+            self.assertEqual(capture["stream_index"], 23)
+            self.assertEqual(capture["observed_at"], 10.0)
+            self.assertEqual(capture["publication"], state)
+            self.assertEqual(capture["tcp"]["client"]["output"], "client: socket state")
+            self.assertIn("timed out", capture["tcp"]["router"]["error"])
+            self.assertEqual(capture["tcp"]["wan"]["output"], "wan: socket state")
+            self.assertEqual(calls, [(name, None, False, ("ss", "-tinmp"), 0.5)
+                                     for name in ("client", "router", "wan")])
+            self.assertEqual(process.poll(), 0)
+            self.assertTrue(stop.exists())
+
+    def test_rss_ceiling_takes_precedence_over_live_stall_diagnostics(self):
+        state = live_state(10.0)
+        state["last"][23] = 7.9
+        rows = []
+        spike = dict(sample(), hwm_bytes=LIMIT)
+        def observe():
+            stress.load_observation(state, 10.0, None)
+
+        with self.assertRaises(stress.Ceiling):
+            stress.measure_into(rows, 0.1, lambda: spike, observe, lambda _: None, ticking())
+        self.assertEqual([row["hwm_bytes"] for row in rows], [LIMIT])
+
+    def test_unavailable_rss_keeps_the_stall_without_live_socket_probes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            output = directory / "result.json"
+            state = live_state(10.0)
+            state["last"][23] = 7.9
+            fixture = type("F", (), {
+                "directory": directory, "stats_samples": [], "failure_snapshot": lambda self: None,
+            })()
+
+            def unavailable():
+                raise FileNotFoundError("daemon status disappeared")
+
+            def body(_result):
+                stress.measure_into([], 0.1, unavailable,
+                                    lambda: stress.load_observation(state, 10.0, None),
+                                    lambda _: None, ticking())
+
+            with self.assertRaisesRegex(stress.StressError, "stream 23 is not progressing"):
+                stress.guarded(directory, output, scenario.Cleanup(), fixture, {}, body)
+            self.assertEqual(json.loads(output.read_text())["stall_sample_error"], "daemon status disappeared")
+            capture = json.loads((directory / "live-stall.json").read_text())
+            self.assertEqual(capture["publication"], state)
+            self.assertEqual(capture["tcp"], {})
 
     def test_failed_stop_skips_diagnostics_and_keeps_the_original_error(self):
         with tempfile.TemporaryDirectory() as tmp:

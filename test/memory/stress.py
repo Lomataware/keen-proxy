@@ -73,6 +73,17 @@ class StressError(scenario.ScenarioError):
     pass
 
 
+class StreamStalled(StressError):
+    """Identifies the stream rejected by the live progress check."""
+
+    def __init__(self, index, publication, observed_at):
+        super().__init__(f"stream {index} is not progressing")
+        self.index = index
+        self.publication = publication
+        self.observed_at = observed_at
+        self.sample_error = None
+
+
 class FatalStress(RuntimeError):
     """Non-retryable failure. wait_for must not swallow it."""
 
@@ -149,6 +160,7 @@ def publication(states, errors, now, seq):
         "live": sum(1 for state in states if state["live"]),
         "verified": [state["verified"] for state in states],
         "last": [state["last"] for state in states],
+        "local_ports": [state["local_port"] for state in states],
         "published_at": now,
         "seq": seq,
         "errors": list(errors),
@@ -177,7 +189,7 @@ def assert_progress(state, now):
         raise StressError("missing per-stream progress")
     for index in range(STREAMS):
         if not stream_progressing(verified[index], last[index], now):
-            raise StressError("stream " + str(index) + " is not progressing")
+            raise StreamStalled(index, state, now)
     return True
 
 
@@ -331,12 +343,25 @@ def measure_into(samples, seconds, read_sample, observe, sleep, monotonic, inter
     """Include the terminal observation: the last sleep is still measured time."""
     started = monotonic()
     while True:
-        observe()
-        row = dict(read_sample())
+        stalled = None
+        try:
+            observe()
+        except StreamStalled as exc:
+            # Record and enforce the RSS ceiling before live diagnostics.
+            stalled = exc
+        try:
+            row = dict(read_sample())
+        except Exception as exc:
+            if stalled is None:
+                raise
+            stalled.sample_error = str(exc)
+            raise stalled from exc
         row["time"] = monotonic()
         samples.append(row)
         if exceeds_rss(row):
             raise Ceiling("RSS high-water mark reached " + str(row["hwm_bytes"]))
+        if stalled is not None:
+            raise stalled
         remaining = seconds - (monotonic() - started)
         if remaining <= 0:
             return monotonic() - started
@@ -554,6 +579,7 @@ def bind_states(sockets):
     lookup, ordered = {}, []
     for index, sock in enumerate(sockets):
         state = {"index": index, "pending": b"", "verified": 0, "last": 0.0, "live": True}
+        state["local_port"] = sock.getsockname()[1]
         lookup[sock] = state
         ordered.append(state)
     return lookup, ordered
@@ -717,6 +743,23 @@ def launch_client(fixture):
     return process, state_path, stop_path
 
 
+def capture_live_stall(fixture, stall):
+    """Save the rejected publication and, when safe, bounded live TCP snapshots."""
+    snapshots = {}
+    if stall.sample_error is None:
+        for role, namespace in (("client", fixture.client), ("router", fixture.router), ("wan", fixture.wan)):
+            snapshot = {"started_at": time.monotonic()}
+            try:
+                snapshot["output"] = fixture.execute(namespace, "ss", "-tinmp", timeout=0.5)
+            except Exception as exc:
+                snapshot["error"] = str(exc)
+            snapshots[role] = snapshot
+    scenario.save_json(fixture.directory / "live-stall.json", {
+        "stream_index": stall.index, "observed_at": stall.observed_at,
+        "publication": stall.publication, "tcp": snapshots,
+    })
+
+
 def execute(fixture, result, run_state, monotonic=time.monotonic, sleep=time.sleep):
     fixture.setup()
     server = only_process(fixture, "sbserver")
@@ -787,9 +830,15 @@ def guarded(directory, output, cleanup, fixture, run_state, body):
         error = exc
         result["error"] = str(exc)
         failure_trace = traceback.format_exc()
-        # Stop first, before logging or expensive diagnostics. A failed stop
-        # retains ownership until poll confirms reaping; cleanup retries it.
+        # Only an individual stream stall needs the bounded live snapshot.
+        if isinstance(exc, StreamStalled) and exc.sample_error is None:
+            attempt(lambda: capture_live_stall(fixture, exc), result, "live_diagnostic_error")
+        # Stop before the post-mortem snapshot and other expensive diagnostics.
+        # A failed stop retains ownership so cleanup can retry.
         attempt(lambda: release_client(fixture, run_state), result, "stop_error")
+        if isinstance(exc, StreamStalled) and exc.sample_error is not None:
+            result["stall_sample_error"] = exc.sample_error
+            attempt(lambda: capture_live_stall(fixture, exc), result, "live_diagnostic_error")
         if run_state.get("client") is None:
             attempt(fixture.failure_snapshot, result, "diagnostic_error")
         attempt(lambda: (directory / "failure.log").write_text(failure_trace) if directory.exists() else None, result, "failure_log_error")
