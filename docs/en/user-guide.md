@@ -41,6 +41,8 @@ Profiles created with **Connection on the router** can route client traffic but 
 
 The file picker accepts `.conf`, `.txt`, `.json`, and `.vpn` up to 2 MiB. For a sing-box file with multiple profiles, choose the outbound or endpoint to import. Router DNS and routes stay under KeenProxy control. In **Failover**, choose the immediate backup and review the inherited chain. Connection parameters stay hidden until you reveal them. See [how failover works](routing.md#fallback-chains).
 
+When importing an ordinary WireGuard `.conf` from a file or pasted text, a bare IPv4 address in `Address` gets `/32`, and a bare IPv6 address gets `/128`. Explicit prefixes are preserved. KeenProxy checks `ListenPort` and `DNS` but does not apply them: the engine chooses the local port, and KeenProxy keeps its configured DNS. The peer's `Endpoint` port is unchanged.
+
 Changes enter the shared draft. Real credentials belong only in your local management session. In the browser demo, use synthetic values.
 
 Use the connection's **Enabled** switch to pause it without deleting its profile, credentials, or routing references. The switch changes the draft only; the running connection changes after **Apply**, and **Discard** restores the saved state. A disabled connection stays visible and editable, but its tunnel/client and availability checks do not run.

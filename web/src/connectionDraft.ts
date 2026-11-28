@@ -142,10 +142,18 @@ const wgFields: Record<string, Record<string, WGSetter>> = {
       wg.private_key = value
     },
     address: (wg, value) => {
-      for (const address of commaList(value)) wg.address.push(address)
+      for (const address of commaList(value)) {
+        // Match wg-quick host prefixes without changing explicit CIDRs.
+        wg.address.push(ipv4(address) ? `${address}/32` : ipv6(address) ? `${address}/128` : address)
+      }
     },
     mtu: (wg, value) => {
       wg.mtu = unsigned(value, 'MTU')
+    },
+    // Validate the client port, but leave socket allocation to the embedded engine.
+    listenport: (_, value) => {
+      if (unsigned(value, 'Invalid WireGuard ListenPort') > 65535)
+        throw new Error('Invalid WireGuard ListenPort')
     },
   },
   peer: {
@@ -230,7 +238,7 @@ function wgAssignment(wg: WireGuard, section: string, line: string): void {
   if (!assign) throw new Error('Unsupported WireGuard setting: ' + key)
   assign(wg, value)
 }
-// Reject unsupported sections, fields, and multiple peers. DNS metadata is checked and discarded.
+// Reject unsupported sections, fields, and multiple peers. DNS and ListenPort are not applied.
 function parseWG(text: string): WireGuard {
   const wg: WireGuard = {
     private_key: '',

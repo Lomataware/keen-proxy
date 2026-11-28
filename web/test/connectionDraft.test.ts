@@ -229,6 +229,27 @@ test('ordinary WireGuard accepts DNS metadata and omits it from the tunnel', () 
     assert.equal(raw.includes(token), false, token)
 })
 
+test('WireGuard .conf import defaults bare host prefixes and does not pin the client port', () => {
+  const iface = '[Interface]\nPrivateKey=a\nAddress=10.1.0.2, 2001:db8::2, 10.2.0.3/24, 2001:db8:1::2/64\n'
+  const peer = '\n[Peer]\nPublicKey=b\nPresharedKey=c\nEndpoint=vpn.example.test:51820\nAllowedIPs=0.0.0.0/0'
+  for (const port of ['0', '51821', '65535']) {
+    const [profile] = importConnections(iface + 'ListenPort=' + port + '\nDNS=1.1.1.1' + peer, 'profile.conf')
+    assert.deepEqual(profile?.wireguard, {
+      private_key: 'a',
+      address: ['10.1.0.2/32', '2001:db8::2/128', '10.2.0.3/24', '2001:db8:1::2/64'],
+      peer: { endpoint: 'vpn.example.test:51820', public_key: 'b', preshared_key: 'c', allowed_ips: ['0.0.0.0/0'] },
+    })
+  }
+  for (const port of ['', '-1', '1.5', '65536']) {
+    assert.throws(() => importConnections(iface + 'ListenPort=' + port + peer, 'profile.conf'), {
+      message: 'Invalid WireGuard ListenPort',
+    })
+  }
+  assert.throws(() => importConnections(iface + peer + '\nListenPort=51821', 'profile.conf'), {
+    message: 'Unsupported WireGuard setting: listenport',
+  })
+})
+
 test('ordinary WireGuard rejects invalid DNS metadata, hooks and extra peers', () => {
   const iface = '[Interface]\nPrivateKey=a\nAddress=10.1.0.2/32\n'
   const peer = '[Peer]\nPublicKey=b\nEndpoint=vpn.example.test:51820'
