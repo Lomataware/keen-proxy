@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import {
   manualConnection,
   importConnections,
+  classifyConnectionImport,
   canFallback,
   connectionChain,
   copyConnection,
@@ -248,6 +249,20 @@ test('WireGuard .conf import defaults bare host prefixes and does not pin the cl
   assert.throws(() => importConnections(iface + peer + '\nListenPort=51821', 'profile.conf'), {
     message: 'Unsupported WireGuard setting: listenport',
   })
+})
+
+test('the file wizard recognizes a Windows WireGuard export with a bare address and ListenPort', () => {
+  const file = [
+    '\uFEFF[Interface]', 'PrivateKey=a', 'Address=192.0.2.10', 'ListenPort=51821',
+    '[Peer]', 'PublicKey=b', 'Endpoint=vpn.example.test:51820',
+  ].join('\r\n')
+  const result = classifyConnectionImport(file, 'client.CONF', 'wireguard')
+  assert.equal(result.kind, 'profiles')
+  assert.equal(result.profiles.length, 1)
+  const [profile] = result.profiles
+  assert.equal(profile?.type, 'wireguard')
+  assert.deepEqual(profile?.wireguard?.address, ['192.0.2.10/32'])
+  assert.equal(profile?.wireguard?.peer.endpoint, 'vpn.example.test:51820')
 })
 
 test('ordinary WireGuard rejects invalid DNS metadata, hooks and extra peers', () => {
