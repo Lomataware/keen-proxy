@@ -31,9 +31,10 @@ import {
   Shield,
 } from '@lucide/vue'
 import { api } from '../api'
-import { appendJournalPage, clientIP, groupRoutes, isRemoteQUICCancel, type RouteGroup } from '../journal'
+import { clientIP, groupRoutes, isRemoteQUICCancel, type RouteGroup } from '../journal'
 import { firewallJournalEntry } from '../firewallJournal'
 import { store, targetLabel } from '../store'
+import { useJournalHistory } from '../useJournalHistory'
 import type { JournalEntry, JournalKind } from '../types'
 
 const route = useRoute()
@@ -58,12 +59,18 @@ const search = ref('')
 const limit = ref(50)
 const filters = reactive<Record<string, string>>({})
 const hideQUICCancel = ref(true)
-const entries = ref<JournalEntry[]>([])
-const facets = ref<Record<string, string[]>>({})
-const hasMore = ref(false)
-const loading = ref(false)
+const { entries, facets, hasMore, loading, missed, load, receive, invalidate } = useJournalHistory(
+  limit,
+  before => api.journal(kind.value, {
+    q: search.value.trim(),
+    limit: limit.value,
+    before,
+    ...filters,
+    hide_quic_cancel: kind.value === 'system' && hideQUICCancel.value ? '1' : undefined,
+  }),
+  error => message.error(error.message),
+)
 const live = ref(true)
-const missed = ref(0) // New entries received while paused.
 const fresh = ref(new Set<number>())
 const expanded = ref<number[]>([])
 const full = ref(false)
@@ -133,62 +140,6 @@ function dateTime(iso: string) {
   return new Date(iso).toLocaleString(locale.value)
 }
 
-let loadSequence = 0
-let olderCapacity: number | undefined
-let historyCursor: number | undefined
-
-// A trimmed window may lose the server boundary. Rewind only to a retained
-// row at or above it; a delayed SSE row below it must not skip history.
-function rewindHistoryCursor() {
-  const cursor = historyCursor
-  if (cursor === undefined) return
-  let oldest = Infinity
-  for (const { id } of entries.value) {
-    if (id === cursor) return
-    if (id > cursor && id < oldest) oldest = id
-  }
-  if (oldest !== Infinity) historyCursor = oldest
-}
-
-// Ignore older page responses after filters change or the component unmounts.
-async function load(more = false) {
-  if (more && loading.value) return
-  const before = more ? historyCursor : undefined
-  if (more && before === undefined) return
-  const seq = ++loadSequence
-  const capacity = Math.max(limit.value, entries.value.length)
-  olderCapacity = more ? capacity + limit.value : undefined
-  loading.value = true
-  try {
-    const page = await api.journal(kind.value, {
-      q: search.value.trim(),
-      limit: limit.value,
-      before,
-      ...filters,
-      hide_quic_cancel: kind.value === 'system' && hideQUICCancel.value ? '1' : undefined,
-    })
-    if (seq !== loadSequence) return
-    entries.value = more ? appendJournalPage(entries.value, page.entries) : page.entries
-    historyCursor = page.entries.at(-1)?.id ?? before
-    hasMore.value = page.has_more
-    facets.value = page.facets
-    missed.value = 0
-  } catch (e) {
-    if (seq === loadSequence) {
-      if (more && entries.value.length > capacity) {
-        entries.value = entries.value.slice(0, capacity)
-        rewindHistoryCursor()
-      }
-      message.error((e as Error).message)
-    }
-  } finally {
-    if (seq === loadSequence) {
-      olderCapacity = undefined
-      loading.value = false
-    }
-  }
-}
-
 // Apply the current server-style filters to incoming stream entries.
 function matches(e: JournalEntry) {
   if (kind.value === 'system' && hideQUICCancel.value && isRemoteQUICCancel(e)) return false
@@ -214,28 +165,7 @@ function connect() {
   source = api.journalStream(kind.value)
   source.onmessage = (ev) => {
     const e = JSON.parse(ev.data) as JournalEntry
-    if (!matches(e)) return
-    // Repeated messages reuse their ID with an updated count.
-    const i = entries.value.findIndex((x) => x.id === e.id)
-    if (i >= 0) {
-      entries.value[i] = e
-      return
-    }
-    if (!live.value) {
-      missed.value++
-      return
-    }
-    // Keep the cursor during a bounded burst. On overflow invalidate the
-    // delayed response and rewind the cursor to the retained history window.
-    let capacity = olderCapacity ?? Math.max(limit.value, entries.value.length)
-    if (olderCapacity !== undefined && entries.value.length >= olderCapacity) {
-      capacity = olderCapacity - limit.value
-      olderCapacity = undefined
-      loadSequence++
-      loading.value = false
-    }
-    entries.value = [e, ...entries.value.slice(0, capacity - 1)]
-    if (entries.value.length === capacity && olderCapacity === undefined) rewindHistoryCursor()
+    if (!matches(e) || !receive(e, live.value)) return
     fresh.value.add(e.id)
     setTimeout(() => fresh.value.delete(e.id), 1500)
   }
@@ -243,7 +173,7 @@ function connect() {
 onUnmounted(() => {
   source?.close()
   clearTimeout(timer)
-  loadSequence++
+  invalidate()
 })
 
 watch(

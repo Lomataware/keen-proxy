@@ -1,0 +1,67 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { ref } from 'vue'
+import type { JournalEntry, JournalPage } from '../src/types.ts'
+import { useJournalHistory } from '../src/useJournalHistory.ts'
+
+const entry = (id: number): JournalEntry => ({ id, time: '2026-11-06T10:24:01Z' })
+const page = (ids: number[], has_more = true): JournalPage => ({ entries: ids.map(entry), has_more, facets: {} })
+
+function setup() {
+  const requests: { before: number | undefined; respond: (page: JournalPage) => void }[] = []
+  const errors: Error[] = []
+  const history = useJournalHistory(ref(2), before => {
+    const { promise, resolve } = Promise.withResolvers<JournalPage>()
+    requests.push({ before, respond: resolve })
+    return promise
+  }, error => errors.push(error))
+  return { ...history, requests, errors, ids: () => history.entries.value.map(row => row.id) }
+}
+
+test('a delayed live row below an accepted page cannot skip server history', async () => {
+  const journal = setup()
+  const initial = journal.load()
+  journal.requests[0]!.respond(page([10, 9]))
+  await initial
+
+  const older = journal.load(true)
+  assert.equal(journal.requests[1]?.before, 9)
+  journal.receive(entry(5), true)
+  journal.requests[1]!.respond(page([8, 7]))
+  await older
+  assert.deepEqual(journal.ids(), [10, 9, 8, 7, 5])
+
+  const next = journal.load(true)
+  assert.equal(journal.requests[2]?.before, 7)
+  journal.requests[2]!.respond(page([6, 5], false))
+  await next
+  assert.deepEqual(journal.ids(), [10, 9, 8, 7, 6, 5])
+  assert.deepEqual(journal.errors, [])
+})
+
+test('an overflowing live burst invalidates delayed history and allows retry from the retained boundary', async () => {
+  const journal = setup()
+  const initial = journal.load()
+  journal.requests[0]!.respond(page([10, 9]))
+  await initial
+
+  const older = journal.load(true)
+  assert.equal(journal.requests[1]?.before, 9)
+  for (const id of [11, 12, 13]) journal.receive(entry(id), true)
+  assert.deepEqual(journal.ids(), [13, 12])
+  assert.equal(journal.hasMore.value, true)
+
+  journal.requests[1]!.respond(page([8, 7], false))
+  await older
+  assert.deepEqual(journal.ids(), [13, 12])
+  assert.equal(journal.loading.value, false)
+  assert.equal(journal.hasMore.value, true)
+
+  const retry = journal.load(true)
+  assert.equal(journal.requests[2]?.before, 12)
+  journal.requests[2]!.respond(page([11, 10]))
+  await retry
+  assert.deepEqual(journal.ids(), [13, 12, 11, 10])
+  assert.equal(journal.loading.value, false)
+  assert.deepEqual(journal.errors, [])
+})
