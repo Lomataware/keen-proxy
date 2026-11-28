@@ -2,16 +2,18 @@ package daemon
 
 import (
 	"context"
-	"github.com/ordo-systems/keen-proxy/internal/compile"
-	"github.com/ordo-systems/keen-proxy/internal/domaincache"
-	"github.com/ordo-systems/keen-proxy/internal/model"
-	"github.com/miekg/dns"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/miekg/dns"
+	"github.com/ordo-systems/keen-proxy/internal/compile"
+	"github.com/ordo-systems/keen-proxy/internal/domaincache"
+	"github.com/ordo-systems/keen-proxy/internal/model"
 )
 
 func TestDomainsObserveAndReconcile(t *testing.T) {
@@ -58,6 +60,52 @@ func TestDomainPreviewDoesNotPopulateActiveCache(t *testing.T) {
 	}
 	if len(d.Domains().Records) != 0 {
 		t.Fatal("preview escaped into active cache")
+	}
+}
+
+func TestDomainRefreshDue(t *testing.T) {
+	now := time.Unix(1000, 0)
+	addresses := []domaincache.Address{{IP: "203.0.113.9", ExpiresAt: now.Add(time.Minute)}}
+	for _, tc := range []struct {
+		name string
+		r    domaincache.Record
+		want bool
+	}{
+		{"recent error with address", domaincache.Record{Error: "DNS failure", HadAddresses: true, Addresses: addresses, AttemptedAt: now.Add(-29 * time.Second)}, false},
+		{"error at retry boundary", domaincache.Record{Error: "DNS failure", HadAddresses: true, Addresses: addresses, AttemptedAt: now.Add(-30 * time.Second)}, true},
+		{"recent empty answer", domaincache.Record{AttemptedAt: now.Add(-29 * time.Second)}, false},
+		{"empty answer at retry boundary", domaincache.Record{AttemptedAt: now.Add(-30 * time.Second)}, true},
+		{"pruned expired answer", domaincache.Record{HadAddresses: true, AttemptedAt: now.Add(-time.Second)}, true},
+		{"fresh answer", domaincache.Record{HadAddresses: true, Addresses: addresses, CheckedAt: now}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := domainRefreshDue(tc.r, now); got != tc.want {
+				t.Fatalf("due = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDueDomainRefreshesPrioritizesExpiryWithoutStarvingRetries(t *testing.T) {
+	now := time.Unix(1000, 0)
+	names := []string{"never.test"}
+	records := make(map[string]domaincache.Record)
+	for i := range 100 {
+		name := fmt.Sprintf("long-%d.test", i)
+		names = append(names, name)
+		records[name] = domaincache.Record{
+			HadAddresses: true, CheckedAt: now.Add(-596 * time.Second), AttemptedAt: now.Add(-596 * time.Second),
+			Addresses: []domaincache.Address{{ExpiresAt: now.Add(4 * time.Second)}},
+		}
+	}
+	names = append(names, "short.test")
+	records["short.test"] = domaincache.Record{
+		HadAddresses: true, CheckedAt: now.Add(-2 * time.Second), AttemptedAt: now.Add(-2 * time.Second),
+		Addresses: []domaincache.Address{{ExpiresAt: now.Add(2 * time.Second)}},
+	}
+	due := dueDomainRefreshes(names, records, now)
+	if len(due) != 100 || due[0] != "short.test" || due[99] != "never.test" {
+		t.Fatalf("want a 100-name batch with the short TTL first and a retry slot, got %v", due)
 	}
 }
 

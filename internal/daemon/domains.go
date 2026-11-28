@@ -240,24 +240,57 @@ func (d *Daemon) runDomains(ctx context.Context) {
 			for _, r := range records {
 				existing[r.Name] = r
 			}
-			due := []string{}
-			for _, name := range names {
-				if domainRefreshDue(existing[name], now) {
-					due = append(due, name)
-				}
-			}
-			if len(due) > 100 {
-				// Short TTLs must not keep later names out of every batch.
-				sort.SliceStable(due, func(i, j int) bool {
-					return existing[due[i]].AttemptedAt.Before(existing[due[j]].AttemptedAt)
-				})
-				due = due[:100]
-			}
+			due := dueDomainRefreshes(names, existing, now)
 			if len(due) > 0 {
 				_, _ = d.RefreshDomains(ctx, due, false)
 			}
 		}()
 	}
+}
+
+// Order live records by the expiry of their last usable address. Keep one
+// retry slot in a full batch so continuously due records cannot starve retries.
+func dueDomainRefreshes(names []string, existing map[string]domaincache.Record, now time.Time) []string {
+	const batchSize = 100
+	var due []string
+	for _, name := range names {
+		if domainRefreshDue(existing[name], now) {
+			due = append(due, name)
+		}
+	}
+	if len(due) < 2 {
+		return due
+	}
+	deadlines := make(map[string]time.Time, len(due))
+	for _, name := range due {
+		for _, address := range existing[name].Addresses {
+			if address.ExpiresAt.After(now) && address.ExpiresAt.After(deadlines[name]) {
+				deadlines[name] = address.ExpiresAt
+			}
+		}
+	}
+	sort.SliceStable(due, func(i, j int) bool {
+		left, right := deadlines[due[i]], deadlines[due[j]]
+		if left.IsZero() != right.IsZero() {
+			return !left.IsZero()
+		}
+		if !left.Equal(right) {
+			return left.Before(right)
+		}
+		return existing[due[i]].AttemptedAt.Before(existing[due[j]].AttemptedAt)
+	})
+	if len(due) <= batchSize {
+		return due
+	}
+	if !deadlines[due[batchSize-1]].IsZero() {
+		for _, name := range due[batchSize:] {
+			if deadlines[name].IsZero() {
+				due[batchSize-1] = name
+				break
+			}
+		}
+	}
+	return due[:batchSize]
 }
 
 // Refresh ahead of the last expiry without asking immediately for short TTLs.
