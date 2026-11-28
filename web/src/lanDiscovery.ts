@@ -76,9 +76,13 @@ export function discoveredLANState(config: Draft, subnet: DiscoveredLAN, context
   const device = subnet.devices[0]
   const ingress = device.name === config.lan.interface || !!config.lan.additional_interfaces?.includes(device.name)
   const otherIngress = [config.lan.interface, ...(config.lan.additional_interfaces ?? [])].filter(name => name !== device.name)
-  // A missing or point-to-point subnet does not prove disjoint traffic.
+  // An enrolled ingress need not be a LAN suggestion, but a host address
+  // alone does not identify its client subnet.
   const unknownIngress = context.inventory !== undefined && otherIngress.some(name =>
-    !context.inventory?.some(link => link.name === name && link.role === 'lan' && link.ipv4_subnets?.length))
+    !context.inventory?.some(link => link.name === name && link.ipv4_subnets?.some(cidr => {
+      const bounds = range(cidr)
+      return bounds && bounds[0] !== bounds[1]
+    })))
   const ingressSubnets = (context.inventory ?? [])
     .filter(other => other.name !== device.name && (other.name === config.lan.interface || config.lan.additional_interfaces?.includes(other.name)))
     .flatMap(other => other.ipv4_subnets ?? [])

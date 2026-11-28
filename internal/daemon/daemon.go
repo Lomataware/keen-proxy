@@ -252,9 +252,10 @@ func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context,
 	d.neighbors = d.readNeighbors(cfg)
 	if blocked == nil {
 		if err := activate(ctx, cfg); err != nil {
-			// Unknown topology cannot safely use existing hooks. Like an
-			// opted-in TPROXY failure, it still allows management recovery.
+			// Unsafe topology or an oversized plan must not leave old jumps
+			// in place, but management remains available for recovery.
 			if !errors.Is(err, errProtectionPreflight) &&
+				!errors.Is(err, compile.ErrIngressRuleBudget) &&
 				(!tproxyEnrolled || (!d.planPending && !errors.Is(err, errPolicyRouteAcquisition))) {
 				return nil, err
 			}
@@ -348,14 +349,18 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 	activation := d.startupBlocked
 	neighbors := d.neighbors
 	ingressChanged := prev != nil && lanIngressChanged(prev.LAN, cfg.LAN)
-	// Parked startup has no watchdog, so first activation also needs a fresh snapshot.
-	if activation != nil || prev == nil || ingressChanged {
+	// First activation and a rejected neighbor update need a fresh snapshot.
+	if activation != nil || prev == nil || ingressChanged || d.neighborUpdatePending {
 		d.neighbors = d.readNeighbors(cfg)
 	}
 	if err := d.applyProtectedLocked(ctx, cfg, protected); err != nil {
 		// Rollback must compile from the previous snapshot, not from draft ingress
 		// or a second ARP scan.
 		d.neighbors = neighbors
+		if errors.Is(err, compile.ErrIngressRuleBudget) {
+			d.audit(by, "Configuration rejected", "config", "error", err.Error()+from)
+			return err
+		}
 		details := err.Error()
 		restore := journalRestoreFailure(err)
 		var rollbackRestore *journal.RestoreDiagnostic
@@ -408,6 +413,7 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 		d.auditEntry(entry)
 		return err
 	}
+	d.neighborUpdatePending = false
 	if activation != nil {
 		err := d.applyAdmissionLocked(ctx)
 		if err == nil && save {
@@ -580,6 +586,10 @@ func (d *Daemon) applyLocked(ctx context.Context, cfg *model.Config) error {
 }
 
 func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, protected []netip.Prefix) error {
+	out, err := d.compileConfigLocked(cfg, protected)
+	if err != nil {
+		return err
+	}
 	prev := d.cfg
 	// A new attempt may change the old plan's dependencies before it reaches iptables.
 	d.planPending = false
@@ -601,8 +611,7 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, pr
 		d.live.Store(cfg)
 	}
 	d.coreRestarted = false
-	out, err := d.compileLocked(protected)
-	if err != nil {
+	if err := d.publishCompiledLocked(out); err != nil {
 		return err
 	}
 	if restarted, err := d.eng.Apply(out.SingBox); err != nil {
@@ -822,6 +831,10 @@ func (d *Daemon) watch(ctx context.Context) {
 			d.neighbors = previous
 			d.neighborUpdatePending = true
 			d.log.Error("recompile", "err", err)
+			if errors.Is(err, compile.ErrIngressRuleBudget) {
+				// No files changed; the last accepted plan can still be repaired.
+				d.checkFirewall(ctx, "watchdog")
+			}
 			return
 		}
 		d.neighborUpdatePending = false
@@ -890,36 +903,44 @@ func (d *Daemon) refreshProtectedPrefixesLocked(ctx context.Context) bool {
 // compileLocked compiles configuration and writes local rule-sets while d.mu
 // is held. sing-box loads the files at startup and watches subsequent changes.
 func (d *Daemon) compileLocked(protected []netip.Prefix) (compile.Output, error) {
-	out, err := compile.Compile(compile.Input{
-		Config: d.cfg, Neighbors: d.neighbors, RuleSetDir: d.opt.RuleSetDir, ProtectedPrefixes: protected,
-	})
+	out, err := d.compileConfigLocked(d.cfg, protected)
 	if err != nil {
 		return out, err
 	}
+	return out, d.publishCompiledLocked(out)
+}
+
+func (d *Daemon) compileConfigLocked(cfg *model.Config, protected []netip.Prefix) (compile.Output, error) {
+	return compile.Compile(compile.Input{
+		Config: cfg, Neighbors: d.neighbors, RuleSetDir: d.opt.RuleSetDir, ProtectedPrefixes: protected,
+	})
+}
+
+func (d *Daemon) publishCompiledLocked(out compile.Output) error {
 	if err := os.MkdirAll(d.opt.RuleSetDir, 0o755); err != nil {
-		return out, err
+		return err
 	}
 	for name, raw := range out.RuleSets {
 		if strings.HasPrefix(name, "dns-") {
 			continue
 		}
 		if err := writeFile(filepath.Join(d.opt.RuleSetDir, name), raw, 0o644); err != nil {
-			return out, err
+			return err
 		}
 	}
 	if err := d.writeCountrySetsLocked(out.Countries); err != nil {
-		return out, err
+		return err
 	}
 	if err := d.writeCategorySetsLocked(out.Categories); err != nil {
-		return out, err
+		return err
 	}
 	d.writeDNSLocked()
 	if d.domainError != "" {
-		return out, fmt.Errorf("DNS rule-sets: %s", d.domainError)
+		return fmt.Errorf("DNS rule-sets: %s", d.domainError)
 	}
 	d.serverHosts = out.ServerHosts
 	d.chains = out.Failover
-	return out, nil
+	return nil
 }
 
 // writeFile atomically replaces a file through a temporary file and rename.
@@ -951,8 +972,10 @@ func lanIngressChanged(prev, next model.LAN) bool {
 
 // removeFirewall removes active interception rules using a fresh bounded context.
 func (d *Daemon) removeFirewall() error {
-	// Cleanup must also run after the serving context is canceled.
-	ctx, cancel := context.WithTimeout(context.Background(), firewallDetachTimeout)
+	// Cleanup must also run after the serving context is canceled. A full
+	// Remove flushes and deletes owned chains, so it needs more than the short
+	// watchdog detach budget to leave clients fail-open.
+	ctx, cancel := context.WithTimeout(context.Background(), firewallRemoveTimeout)
 	defer cancel()
 	plan := d.plan
 	if d.planDetachPending {

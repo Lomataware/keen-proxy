@@ -204,6 +204,44 @@ func TestCompileMultipleIngressInterfaces(t *testing.T) {
 	}
 }
 
+func TestCompileRejectsResolvedIngressRuleOverflow(t *testing.T) {
+	const mac = "02:00:00:00:00:99"
+	neighbors := func(n int) devices.Neighbors {
+		bindings := make([]devices.ARPBinding, n)
+		for i := range bindings {
+			bindings[i] = devices.ARPBinding{
+				IP:        netip.AddrFrom4([4]byte{10, 0, byte(i >> 8), byte(i)}),
+				Interface: "br1",
+			}
+		}
+		return devices.Neighbors{Multiple: map[string][]devices.ARPBinding{mac: bindings}}
+	}
+	cfg := &model.Config{
+		LAN:       model.LAN{Interface: "br0", AdditionalInterfaces: []string{"br1"}},
+		Intercept: model.Intercept{Mode: model.InterceptTProxy},
+		Networks:  []model.Network{{Name: "Home", CIDR: "10.0.0.0/8", Mode: model.ModeSplit, Target: model.TargetDirect}},
+		Clients:   []model.Client{{Name: "Off", MAC: mac, Mode: model.ModeOff}},
+	}
+	cfg.Defaults()
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("configuration must pass the preliminary budget: %v", err)
+	}
+
+	// Multiple IPv4 addresses for one MAC on one interface stay within budget.
+	out, err := Compile(Input{Config: cfg, Neighbors: neighbors(5400)})
+	if err != nil {
+		t.Fatalf("plan within the budget must compile: %v", err)
+	}
+	if got := len(out.Plan.ExcludedIngress); got != 5400 {
+		t.Fatalf("resolved exclusions were truncated: %d", got)
+	}
+
+	// The same configuration can expand past the budget after address resolution.
+	if _, err := Compile(Input{Config: cfg, Neighbors: neighbors(5500)}); err == nil || !strings.Contains(err.Error(), "firewall rule budget") {
+		t.Fatalf("resolved plan over the budget must be rejected: %v", err)
+	}
+}
+
 func TestCompileProtectedPrefixes(t *testing.T) {
 	cfg, err := model.Parse([]byte(testYAML))
 	if err != nil {

@@ -195,6 +195,11 @@ func validIngressName(name string) bool {
 	return true
 }
 
+// MaxFirewallRules bounds the interface-scoped iptables rules a multi-interface
+// plan may install. Validation estimates the expanded count before neighbor
+// addresses are known; Compile rechecks the resolved plan against this limit.
+const MaxFirewallRules = 16_384
+
 // boundMultiLANRules caps interface-scoped rules before compilation, including
 // client policies whose ARP addresses may appear after Apply.
 func (c *Config) boundMultiLANRules(add func(string, ...any)) {
@@ -203,9 +208,8 @@ func (c *Config) boundMultiLANRules(add func(string, ...any)) {
 	}
 	// Two DNS redirects, up to four guard rules, and at most three rules per
 	// bypass address or participating source (TCP, UDP and QUIC).
-	const maxRules = 16_384
 	perInterface := 6 + 3*(len(c.DNS.BypassSources)+len(c.Networks)+len(c.Clients))
-	if len(c.LAN.AdditionalInterfaces)+1 > maxRules/perInterface {
+	if len(c.LAN.AdditionalInterfaces)+1 > MaxFirewallRules/perInterface {
 		add("lan.additional_interfaces: exceeds the multi-interface firewall rule budget; reduce interfaces, source policies or DNS bypass addresses")
 	}
 }

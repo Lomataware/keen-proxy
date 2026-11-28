@@ -142,3 +142,40 @@ func TestRenderNoSourcesKeepsDNSOnly(t *testing.T) {
 		t.Errorf("DNS must always be intercepted:\n%s", got)
 	}
 }
+
+func TestInterfaceRuleCountMatchesRender(t *testing.T) {
+	mixed := func(mode model.InterceptMode) Plan {
+		p := testPlan(mode)
+		p.Interfaces = []string{"br0", "wg-home"}
+		p.DNSBypassSources = []netip.Addr{netip.MustParseAddr("192.168.7.104"), netip.MustParseAddr("192.168.7.105")}
+		p.BlockEncryptedDNS = true
+		p.Sources = []netip.Prefix{netip.MustParsePrefix("192.168.7.0/24"), netip.MustParsePrefix("198.51.100.0/24")}
+		p.SourcesIngress = []IngressSource{{IP: netip.MustParseAddr("192.168.7.104"), Interface: "br0"}}
+		p.ExcludedIngress = []IngressSource{{IP: netip.MustParseAddr("192.168.7.88"), Interface: "br0"}}
+		return p
+	}
+	for _, tc := range []struct {
+		name  string
+		mode  model.InterceptMode
+		build func(model.InterceptMode) Plan
+		want  int
+	}{
+		{"mixed tproxy", model.InterceptTProxy, mixed, 38},
+		{"mixed redirect", model.InterceptRedirect, mixed, 32},
+		{"exclusions without sources", model.InterceptTProxy, func(mode model.InterceptMode) Plan {
+			p := mixed(mode)
+			p.Sources, p.SourcesIngress = nil, nil
+			return p
+		}, 21},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := tc.build(tc.mode)
+			if got := p.InterfaceRuleCount(); got != tc.want {
+				t.Errorf("InterfaceRuleCount() = %d, want %d", got, tc.want)
+			}
+			if got := strings.Count(p.Render(), "-i "); got != tc.want {
+				t.Errorf("Render has %d interface-scoped rules, want %d", got, tc.want)
+			}
+		})
+	}
+}

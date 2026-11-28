@@ -13,7 +13,11 @@ import (
 )
 
 const firewallVerifyRetryDelay = 250 * time.Millisecond
+
+// Detaching entry jumps keeps reconciliation short. Full removal also flushes
+// and deletes owned chains, so it retains the longer cleanup budget.
 const firewallDetachTimeout = time.Second
+const firewallRemoveTimeout = 10 * time.Second
 
 // installFirewall installs the current plan and makes shutdown responsible for its cleanup.
 // A failed update stays pending even when the previous entry jumps remain installed.

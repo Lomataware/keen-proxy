@@ -3,11 +3,15 @@ package daemon
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/ordo-systems/keen-proxy/internal/compile"
 	"github.com/ordo-systems/keen-proxy/internal/model"
 )
 
@@ -131,5 +135,100 @@ func TestUnavailableTopologyDetachesResidualStartupJumps(t *testing.T) {
 	d.mu.Unlock()
 	if err != nil || blocked == nil || !runner.missing || runner.applyCalls != 0 || d.Status(t.Context()).Firewall {
 		t.Fatalf("startup with unreadable topology did not detach residual rules and park interception: blocked=%t err=%v", blocked != nil, err)
+	}
+}
+
+const budgetClientMAC = "02:00:00:00:00:01"
+
+func oversizedIngressARP(t *testing.T) string {
+	t.Helper()
+	var arp strings.Builder
+	arp.WriteString("IP address HW type Flags HW address Mask Device\n")
+	for i := range 8300 {
+		fmt.Fprintf(&arp, "198.18.%d.%d 0x1 0x2 %s * br0\n", i/256, i%256, budgetClientMAC)
+	}
+	path := filepath.Join(t.TempDir(), "arp")
+	if err := os.WriteFile(path, []byte(arp.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestIngressBudgetKeepsManagementAvailableOnStartup(t *testing.T) {
+	holdMemoryLimit(t)
+	cfg := quietConfig(t)
+	cfg.LAN.Interface = "br0"
+	cfg.LAN.AdditionalInterfaces = []string{"br1"}
+	cfg.DNS.Listen = "0.0.0.0:0"
+	cfg.Intercept.Mode = model.InterceptRedirect
+	cfg.Clients = []model.Client{{MAC: budgetClientMAC, Mode: model.ModeOff}}
+	cfg.Networks = []model.Network{{Name: "LAN", CIDR: "198.18.0.0/15", Mode: model.ModeSplit}}
+	runner := &watchdogRunner{}
+	d := newMemoryDaemon(t, writeSavedConfig(t, cfg), runner)
+	d.opt.ARPPath = oversizedIngressARP(t)
+	d.readProtectedPrefixes = func(model.LAN) ([]netip.Prefix, error) { return nil, nil }
+	t.Cleanup(d.shutdown)
+
+	d.mu.Lock()
+	blocked, err := d.startLocked(t.Context(), func(ctx context.Context, cfg *model.Config) error {
+		err := d.applyProtectedLocked(ctx, cfg, nil)
+		if !errors.Is(err, compile.ErrIngressRuleBudget) {
+			t.Errorf("startup activation returned %v, want budget rejection", err)
+		}
+		return err
+	})
+	d.mu.Unlock()
+	if err != nil || blocked == nil || !runner.missing || runner.applyCalls != 0 ||
+		d.Status(t.Context()).Firewall || d.Config().LAN.Interface != "br0" {
+		t.Fatalf("oversized plan did not detach residual rules and leave management available: blocked=%t err=%v", blocked != nil, err)
+	}
+}
+
+func TestIngressBudgetWatchdogRepairsLastAcceptedPlan(t *testing.T) {
+	d, runner := eventDaemon(t, time.Hour)
+	d.cfg = quietConfig(t)
+	d.cfg.LAN.Interface = "br0"
+	d.cfg.LAN.AdditionalInterfaces = []string{"br1"}
+	d.cfg.DNS.Listen = "0.0.0.0:0"
+	d.cfg.Intercept.Mode = model.InterceptRedirect
+	d.cfg.Clients = []model.Client{{MAC: budgetClientMAC, Mode: model.ModeOff}}
+	d.cfg.Networks = []model.Network{{Name: "LAN", CIDR: "198.18.0.0/15", Mode: model.ModeSplit}}
+	d.opt.ARPPath = oversizedIngressARP(t)
+	d.readProtectedPrefixes = func(model.LAN) ([]netip.Prefix, error) { return nil, nil }
+	accepted := d.plan.Render()
+
+	d.watch(t.Context())
+	if !d.neighborUpdatePending || runner.missing || runner.applyCalls != 1 || runner.restoreInput != accepted {
+		t.Fatal("watchdog did not repair the last accepted firewall plan after rejecting the oversized neighbor snapshot")
+	}
+
+	// Apply with the same ingress must not accept the stale neighbor snapshot.
+	draft := *d.cfg
+	if err := d.Apply(t.Context(), &draft); !errors.Is(err, compile.ErrIngressRuleBudget) {
+		t.Fatalf("same-ingress Apply returned %v, want budget rejection", err)
+	}
+	if runner.applyCalls != 1 || d.plan.Render() != accepted || !d.neighborUpdatePending {
+		t.Fatal("rejected same-ingress Apply disturbed the last accepted firewall plan")
+	}
+}
+
+func TestIngressBudgetRejectsApplyWithoutReplacingAcceptedPlan(t *testing.T) {
+	d, runner := eventDaemon(t, time.Hour)
+	d.readProtectedPrefixes = func(model.LAN) ([]netip.Prefix, error) { return nil, nil }
+	d.opt.ARPPath = oversizedIngressARP(t)
+	draft := quietConfig(t)
+	draft.LAN.Interface = "br0"
+	draft.LAN.AdditionalInterfaces = []string{"br1"}
+	draft.DNS.Listen = "0.0.0.0:0"
+	draft.Intercept.Mode = model.InterceptRedirect
+	draft.Clients = []model.Client{{MAC: budgetClientMAC, Mode: model.ModeOff}}
+	draft.Networks = []model.Network{{Name: "LAN", CIDR: "198.18.0.0/15", Mode: model.ModeSplit}}
+	accepted, plan := d.cfg, d.plan.Render()
+
+	if err := d.Apply(t.Context(), draft); !errors.Is(err, compile.ErrIngressRuleBudget) {
+		t.Fatalf("Apply returned %v, want budget rejection", err)
+	}
+	if d.cfg != accepted || d.plan.Render() != plan || !d.planOn || runner.applyCalls != 0 {
+		t.Fatal("rejected draft changed the accepted configuration or firewall plan")
 	}
 }

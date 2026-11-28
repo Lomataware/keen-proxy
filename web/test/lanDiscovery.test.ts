@@ -173,14 +173,16 @@ test('new VPN profiles cannot use an ingress staged in the same draft', () => {
 })
 
 test('a point-to-point ingress without known subnets blocks automatic participation', () => {
-  const tun: RouterInterface = { name: 'tun0', up: true, kind: 'tun' }
-  const withTunnel = [...inventory, tun]
-  const draft = { lan: { interface: 'br0', wan: 'eth3', additional_interfaces: ['tun0'] }, networks: [] as Network[] }
-  const guest = discoveredLANs(withTunnel).find(row => row.cidr === '192.168.50.0/24')!
-  assert.equal(readState(draft, guest, { inventory: withTunnel }).blocked, 'unknownIngress')
-  updateMode(draft, guest, 'Guest', 'split', { inventory: withTunnel })
-  assert.deepEqual(draft.networks, [])
-  assert.deepEqual(draft.lan.additional_interfaces, ['tun0'])
+  for (const ipv4_subnets of [undefined, ['10.23.0.1/32']]) {
+    const tun: RouterInterface = { name: 'tun0', up: true, kind: 'tun', ipv4_subnets }
+    const withTunnel = [...inventory, tun]
+    const draft = { lan: { interface: 'br0', wan: 'eth3', additional_interfaces: ['tun0'] }, networks: [] as Network[] }
+    const guest = discoveredLANs(withTunnel).find(row => row.cidr === '192.168.50.0/24')!
+    assert.equal(readState(draft, guest, { inventory: withTunnel }).blocked, 'unknownIngress')
+    updateMode(draft, guest, 'Guest', 'split', { inventory: withTunnel })
+    assert.deepEqual(draft.networks, [])
+    assert.deepEqual(draft.lan.additional_interfaces, ['tun0'])
+  }
 })
 
 test('overlap checks prefixes on configured ingress even when the interface role excludes LAN suggestions', () => {
@@ -195,6 +197,18 @@ test('overlap checks prefixes on configured ingress even when the interface role
     assert.deepEqual(draft.networks, [])
     assert.deepEqual(draft.lan.additional_interfaces, ['nwg0'])
   }
+})
+
+test('a known disjoint WireGuard ingress does not block adding a discovered LAN', () => {
+  const tunnel: RouterInterface = {
+    name: 'nwg0', kind: 'wireguard', role: 'vpn-server', up: true, ipv4_subnets: ['10.23.0.0/24'],
+  }
+  const context = { inventory: [...inventory.filter(device => device.name !== tunnel.name), tunnel] }
+  const draft = { lan: { interface: 'br0', wan: 'eth3', additional_interfaces: ['nwg0'] }, networks: [] as Network[] }
+  assert.ok(!discoveredLANs(context.inventory).some(subnet => subnet.cidr === '10.23.0.0/24'))
+  setDiscoveredLANMode(draft, guest, 'Guest', 'split', context)
+  assert.deepEqual(draft.lan.additional_interfaces, ['nwg0', 'br-guest'])
+  assert.deepEqual(draft.networks.map(network => [network.cidr, network.mode]), [[guest.cidr, 'split']])
 })
 
 test('off-link active policies prevent automatic ingress; confined or off policies do not', () => {

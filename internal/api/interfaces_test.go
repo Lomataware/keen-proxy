@@ -171,6 +171,35 @@ func TestRouterInterfaceStaleTopologyAndWANBridge(t *testing.T) {
 	}
 }
 
+func TestRouterInterfaceDefaultRouteMember(t *testing.T) {
+	links := []net.Interface{
+		{Name: "br-isp", Index: 1}, {Name: "eth-isp", Index: 2},
+		{Name: "br-home", Index: 3}, {Name: "eth-home", Index: 4},
+	}
+	topology := interfaceTopology{
+		links: map[int]kernelInterface{
+			1: {name: "br-isp", kind: "bridge"},
+			2: {name: "eth-isp", kind: "ether", master: 1},
+			3: {name: "br-home", kind: "bridge"},
+			4: {name: "eth-home", kind: "ether", master: 3},
+		},
+		defaults:    map[int]bool{2: true},
+		routesKnown: true,
+	}
+	got := interfaceInventory(links, topology, nil, model.LAN{}, nil)
+	// protectedLinks treats a bridge with a default-route member as an uplink,
+	// so the inventory must not offer it as a discovered LAN.
+	want := []routerInterface{
+		{Name: "br-home", Kind: "bridge", Role: "lan"},
+		{Name: "br-isp", Kind: "bridge"},
+		{Name: "eth-home", Kind: "ether"},
+		{Name: "eth-isp", Kind: "ether", Role: "wan"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("inventory = %+v, want %+v", got, want)
+	}
+}
+
 func TestRouterInterfaceTunnelOnlyBridge(t *testing.T) {
 	links := []net.Interface{{Name: "tunnel-bridge", Index: 1}, {Name: "port1", Index: 2},
 		{Name: "mixed-bridge", Index: 3}, {Name: "port2", Index: 4}, {Name: "port3", Index: 5}}

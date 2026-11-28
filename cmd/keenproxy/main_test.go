@@ -2,12 +2,16 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -73,5 +77,46 @@ func TestStartupStateRequiresAnActiveDaemonOrAPIBindWhenParked(t *testing.T) {
 				t.Fatalf("unexpected startup state = %q, %v", got, err)
 			}
 		})
+	}
+}
+
+func TestDryRunPropagatesProtectedPrefixes(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "config.yaml")
+	raw := []byte("dns: {upstreams: [\"https://1.1.1.1/dns-query\"]}\n" +
+		"networks:\n  - {name: Home, cidr: 192.168.7.0/24, mode: split, target: direct}\n")
+	if err := os.WriteFile(configPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	protected := []netip.Prefix{netip.MustParsePrefix("198.51.100.0/24"), netip.MustParsePrefix("203.0.113.7/32")}
+	out, err := dryRunOutput(configPath, filepath.Join(dir, "arp"), filepath.Join(dir, "rule-sets"), func(model.LAN) ([]netip.Prefix, error) {
+		return protected, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(out.Plan.ProtectedPrefixes, protected) {
+		t.Fatalf("ProtectedPrefixes = %v, want %v", out.Plan.ProtectedPrefixes, protected)
+	}
+	rules := out.Plan.Render()
+	for _, prefix := range protected {
+		if !strings.Contains(rules, "-d "+prefix.String()+" -j RETURN") {
+			t.Errorf("dry-run plan lost protected destination %s:\n%s", prefix, rules)
+		}
+	}
+}
+
+func TestDryRunReportsProtectedPrefixReadFailure(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(configPath, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	readErr := errors.New("route feed unavailable")
+	_, err := dryRunOutput(configPath, filepath.Join(dir, "arp"), filepath.Join(dir, "rule-sets"), func(model.LAN) ([]netip.Prefix, error) {
+		return nil, readErr
+	})
+	if !errors.Is(err, readErr) {
+		t.Fatalf("dry-run must propagate protected prefix read failures: %v", err)
 	}
 }

@@ -331,6 +331,7 @@ func interfaceInventory(links []net.Interface, topology interfaceTopology, ndm m
 		matches = make(map[string]ndmMatch)
 	}
 	tunnelBridges := tunnelOnlyBridges(topology.links)
+	uplinkMasters := uplinkBridgeMasters(links, topology)
 	var wanMaster int
 	for i := range links {
 		link := &links[i]
@@ -457,7 +458,7 @@ func interfaceInventory(links []net.Interface, topology interfaceTopology, ndm m
 		}
 		match := matches[raw.Name]
 		row.Label = match.label
-		blockLAN := match.blockLAN || tunnelBridges[raw.Index] || raw.Index > 0 && raw.Index == wanMaster
+		blockLAN := match.blockLAN || tunnelBridges[raw.Index] || uplinkMasters[raw.Index] || raw.Index > 0 && raw.Index == wanMaster
 		classifyInterface(row, link, match.info, lan, topology.routesKnown, topology.defaults[raw.Index], blockLAN)
 	}
 	slices.SortFunc(result, func(a, b routerInterface) int { return strings.Compare(a.Name, b.Name) })
@@ -499,6 +500,28 @@ func classifyInterface(row *routerInterface, link kernelInterface, ndm ndmInterf
 
 func isVPNTunnelKind(kind string) bool {
 	return kind == "wireguard" || kind == "tun" || kind == "tap" || kind == "tuntap"
+}
+
+// A bridge with a default-route member faces an uplink. protectedLinks applies
+// the same rule, so automatic LAN discovery must not offer that bridge. The
+// member name must match the kernel snapshot; a stale index is not evidence.
+func uplinkBridgeMasters(links []net.Interface, topology interfaceTopology) map[int]bool {
+	names := make(map[int]string, len(links))
+	for i := range links {
+		names[links[i].Index] = links[i].Name
+	}
+	var masters map[int]bool
+	for index, isDefault := range topology.defaults {
+		member := topology.links[index]
+		if !isDefault || member.master <= 0 || names[index] != member.name {
+			continue
+		}
+		if masters == nil {
+			masters = make(map[int]bool)
+		}
+		masters[member.master] = true
+	}
+	return masters
 }
 
 // A bridge is a tunnel endpoint only when it has at least one port and all its

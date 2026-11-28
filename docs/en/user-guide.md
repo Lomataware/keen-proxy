@@ -234,6 +234,9 @@ Use the router's interface names, not a comma-separated string. A configured int
 
 `0.0.0.0:5354` is the default when no listener address is set. The interface list restricts interception, not direct access to the DNS listener. Keep the listener port restricted to trusted clients in the router firewall.
 
+Automatic LAN suggestions exclude bridges with a port carrying a default route.
+If the discovered client addresses expand the interface-scoped rules beyond the firewall budget, KeenProxy rejects the new plan rather than dropping individual exclusions.
+
 The list selects where IPv4 traffic can be intercepted; it does not assign a routing policy. Add each participating IPv4 subnet under **Connections → Clients** and apply once. For clients of a WireGuard server on the router, select its ingress interface and add the tunnel subnet. Those clients can route by subnet without appearing in the MAC-based device list. Use distinct subnets if you need different policies.
 
 A MAC-based rule adds interception only on interfaces where the client address was learned. Subnet rules and static client IPs still match the source address on every configured ingress. If one of those rules independently intercepts the same IPv4 on another ingress, the routing engine cannot distinguish the two connections by ingress and may apply the same client policy. Use non-overlapping IPv4 address ranges across segments when their routing policies must differ.

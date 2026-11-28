@@ -4,6 +4,7 @@ package compile
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -23,6 +24,9 @@ const (
 	tagUDPIn  = "udp-in"
 	tagDirect = "direct"
 )
+
+// ErrIngressRuleBudget means resolved addresses make a plan too large to install.
+var ErrIngressRuleBudget = errors.New("exceeds the multi-interface firewall rule budget")
 
 // Input combines validated configuration with runtime address information.
 type Input struct {
@@ -111,6 +115,9 @@ func Compile(in Input) (Output, error) {
 		ProtectedPrefixes: in.ProtectedPrefixes,
 	}
 	clients, networks := policies(in, &plan)
+	if err := checkIngressRuleBudget(c, &plan); err != nil {
+		return Output{}, err
+	}
 
 	chains, tags := failover(c)
 	sb, err := json.MarshalIndent(singBox(c, in.RuleSetDir, networks, conns, chains, tags), "", "  ")
@@ -134,6 +141,20 @@ func Compile(in Input) (Output, error) {
 		Failover:    chains,
 		Plan:        plan,
 	}, nil
+}
+
+// checkIngressRuleBudget rejects a resolved multi-interface plan that exceeds
+// the configuration-time firewall budget. Address resolution can add one
+// exclusion per observed address/interface pair, so the preliminary estimate
+// alone cannot bound the installed rule set; never truncate those exclusions.
+func checkIngressRuleBudget(c *model.Config, plan *netfilter.Plan) error {
+	if len(c.LAN.AdditionalInterfaces) == 0 {
+		return nil
+	}
+	if n := plan.InterfaceRuleCount(); n > model.MaxFirewallRules {
+		return fmt.Errorf("lan.additional_interfaces: resolved firewall plan expands to %d interface-scoped rules, limit %d: %w; reduce interfaces, client addresses, source policies or DNS bypass addresses", n, model.MaxFirewallRules, ErrIngressRuleBudget)
+	}
+	return nil
 }
 
 // policies resolves client inheritance, populates firewall sources and

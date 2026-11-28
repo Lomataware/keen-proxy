@@ -58,6 +58,26 @@ type IngressSource struct {
 // SourceCount counts global and ingress-scoped interception sources.
 func (p Plan) SourceCount() int { return len(p.Sources) + len(p.SourcesIngress) }
 
+// InterfaceRuleCount counts the ingress-interface-scoped rules Render emits,
+// without rendering them. Compile uses it to enforce the multi-interface
+// firewall rule budget after client addresses are resolved.
+func (p Plan) InterfaceRuleCount() int {
+	interfaces := len(p.Interfaces)
+	n := interfaces * (2 + 2*len(p.DNSBypassSources)) // two DNS redirects and two returns per bypass address and interface
+	if p.BlockEncryptedDNS {
+		n += 4 * interfaces // port 853 rejections before and after conntrack
+	}
+	if p.SourceCount() == 0 {
+		return n + len(p.ExcludedIngress) // only the unconditional QUIC source returns remain
+	}
+	chains := 2 // TCP and QUIC
+	if p.Mode == model.InterceptTProxy {
+		chains++ // UDP
+	}
+	n += (interfaces*len(p.Sources) + len(p.SourcesIngress)) * chains
+	return n + len(p.ExcludedIngress)*chains
+}
+
 // Jump connects a built-in chain to an owned interception chain.
 type Jump struct {
 	Table, From, To string
