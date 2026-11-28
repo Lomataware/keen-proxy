@@ -50,6 +50,7 @@ func (s *Server) journalPage(w http.ResponseWriter, r *http.Request) {
 	}
 	v := r.URL.Query()
 	q := journal.Query{Text: v.Get("q"), Filters: map[string]string{}}
+	q.HideQUICCancel = k == journal.System && v.Get("hide_quic_cancel") == "1"
 	q.Before, _ = strconv.ParseUint(v.Get("before"), 10, 64)
 	q.Limit, _ = strconv.Atoi(v.Get("limit"))
 	for _, f := range journal.Fields[k] {

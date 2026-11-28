@@ -222,6 +222,8 @@ Watchdog recovery events include the failed firewall check and the verification 
 
 Open **Logs** and switch between **Routing**, **Audit**, and **System**. In **Routing**, **Group repeats** combines matching loaded records in 30-second windows. Expand a group to see its members or clear the checkbox for individual entries. Search and filters narrow the view. A routing record explains which outbound was selected. Check the application separately to confirm that the connection and transfer succeeded. New routing records in the browser demo are generated locally by the simulation.
 
+In **Logs → System**, **Hide remote QUIC stream cancellations with code 0** is checked by default. It hides only those specific sing-box records from history and live updates. Clear it to see the original `ERROR` entries. Other errors remain visible, and exports and diagnostic archives still include the hidden records. A code of zero does not prove that a transfer succeeded.
+
 ![Routing journal with synthetic records](../assets/screenshots/en-journal.png)
 
 ## 8. Find settings and manage backups

@@ -65,6 +65,9 @@ func levelName(l slog.Level) string {
 // Uncolored sing-box line: "+0300 2026-11-05 23:24:50 WARN [1234 5ms] outbound/fi: …".
 var reSingBox = regexp.MustCompile(`^(?:[+-]\d{4} \d{4}-\d\d-\d\d \d\d:\d\d:\d\d )?(TRACE|DEBUG|INFO|WARN|ERROR|FATAL|PANIC)\s+(?:\[[^\]]*\]\s+)?(.*)$`)
 
+// Keep this exact diagnostic in sync with isRemoteQUICCancel in the panel.
+var reQUICCancel = regexp.MustCompile(`^connection: connection (upload|download) closed: stream [0-9]+ canceled by remote with error code 0$`)
+
 // ReadSingBox reads sing-box log lines until EOF and appends them to j.
 func ReadSingBox(r io.Reader, j *Journal, mirror io.Writer) {
 	sc := bufio.NewScanner(r)

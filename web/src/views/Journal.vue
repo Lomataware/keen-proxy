@@ -31,7 +31,7 @@ import {
   Shield,
 } from '@lucide/vue'
 import { api } from '../api'
-import { clientIP, groupRoutes, type RouteGroup } from '../journal'
+import { clientIP, groupRoutes, isRemoteQUICCancel, type RouteGroup } from '../journal'
 import { firewallJournalEntry } from '../firewallJournal'
 import { store, targetLabel } from '../store'
 import type { JournalEntry, JournalKind } from '../types'
@@ -57,6 +57,7 @@ watch(kind, (k) => router.replace({ query: { tab: k } }))
 const search = ref('')
 const limit = ref(50)
 const filters = reactive<Record<string, string>>({})
+const hideQUICCancel = ref(true)
 const entries = ref<JournalEntry[]>([])
 const facets = ref<Record<string, string[]>>({})
 const hasMore = ref(false)
@@ -143,6 +144,7 @@ async function load(more = false) {
       limit: limit.value,
       before: more ? entries.value.at(-1)?.id : undefined,
       ...filters,
+      hide_quic_cancel: kind.value === 'system' && hideQUICCancel.value ? '1' : undefined,
     })
     if (seq !== loadSequence) return
     entries.value = more ? [...entries.value, ...page.entries] : page.entries
@@ -158,6 +160,7 @@ async function load(more = false) {
 
 // Apply the current server-style filters to incoming stream entries.
 function matches(e: JournalEntry) {
+  if (kind.value === 'system' && hideQUICCancel.value && isRemoteQUICCancel(e)) return false
   for (const [k, v] of Object.entries(filters)) {
     if (!v) continue
     const got =
@@ -221,6 +224,11 @@ watch(search, () => {
   timer = window.setTimeout(() => load(), 300)
 })
 watch(limit, () => load())
+watch(hideQUICCancel, (hide) => {
+  if (kind.value !== 'system') return
+  if (hide) entries.value = entries.value.filter(e => !isRemoteQUICCancel(e))
+  load()
+})
 
 function toggleLive() {
   live.value = !live.value
@@ -645,6 +653,9 @@ const emptyText = computed(() =>
     <div v-if="kind === 'routes'" class="grouping">
       <NCheckbox v-model:checked="grouped">{{ t('ui.grouped') }}</NCheckbox
       ><span class="muted">{{ t('ui.groupHint') }}</span>
+    </div>
+    <div v-else-if="kind === 'system'" class="grouping">
+      <NCheckbox v-model:checked="hideQUICCancel">{{ t('ui.hideQUICCancel') }}</NCheckbox>
     </div>
     <p class="live muted">
       <i class="dot" :class="{ on: live }" />

@@ -50,6 +50,7 @@ func (d *Demo) startJournals(firewallFixture []byte) {
 		{Level: "INFO", Source: "keenproxy", Message: "configuration applied and saved"},
 		{Level: "ERROR", Source: "sing-box", Message: "inbound/redirect[redirect-in]: process connection from 192.168.7.35:51244: dial tcp 142.250.74.46:443: i/o timeout"},
 		{Level: "ERROR", Source: "keenproxy", Message: "rule restoration failed trigger=netfilter_hook outcome=verify_failed error=synthetic"},
+		{Level: "ERROR", Source: "sing-box", Message: "connection: connection upload closed: stream 276 canceled by remote with error code 0"},
 	} {
 		e.Time = time.Now().Add(-time.Duration(60-i*9) * time.Minute)
 		sys.Add(e)

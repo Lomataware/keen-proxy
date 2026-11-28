@@ -362,3 +362,45 @@ func TestJournalEndpoints(t *testing.T) {
 		t.Errorf("export: %q\n%s", w.Header().Get("Content-Disposition"), w.Body)
 	}
 }
+
+func TestJournalQUICCancelFilter(t *testing.T) {
+	s, d := newServer()
+	h := s.Handler()
+	cancel := "connection: connection upload closed: stream 276 canceled by remote with error code 0"
+	entries := []journal.Entry{
+		{Level: "ERROR", Source: "sing-box", Message: "connection: connection upload closed: i/o timeout"},
+		{Level: "ERROR", Source: "sing-box", Message: strings.TrimSuffix(cancel, "0") + "1"},
+		{Level: "ERROR", Source: "keenproxy", Message: cancel},
+		{Level: "ERROR", Source: "sing-box", Message: cancel + ": more context"},
+		{Level: "ERROR", Source: "sing-box", Message: cancel},
+		{Level: "ERROR", Source: "sing-box", Message: strings.Replace(cancel, "upload", "download", 1)},
+	}
+	for _, e := range entries {
+		d.journals[journal.System].Add(e)
+	}
+	page := func(query string) journal.Page {
+		t.Helper()
+		w := do(t, h, "GET", "/api/journal/system"+query, "", "secret", lan)
+		var p journal.Page
+		if err := json.Unmarshal(w.Body.Bytes(), &p); w.Code != http.StatusOK || err != nil {
+			t.Fatalf("journal: %d %s", w.Code, w.Body)
+		}
+		return p
+	}
+	p := page("?hide_quic_cancel=1&level=ERROR&limit=2")
+	if len(p.Entries) != 2 || !p.HasMore || p.Entries[0].Message != entries[3].Message || p.Entries[1].Source != "keenproxy" {
+		t.Fatalf("first filtered page: %+v", p)
+	}
+	p = page("?hide_quic_cancel=1&level=ERROR&limit=2&before=" + strconv.FormatUint(p.Entries[1].ID, 10))
+	if len(p.Entries) != 2 || p.HasMore || p.Entries[0].Message != entries[1].Message || p.Entries[1].Message != entries[0].Message {
+		t.Fatalf("second filtered page: %+v", p)
+	}
+	p = page("")
+	if len(p.Entries) != len(entries) || p.Entries[1].Message != cancel || p.Entries[1].Level != "ERROR" {
+		t.Fatalf("unfiltered page: %+v", p)
+	}
+	w := do(t, h, "GET", "/api/journal/system/export?since=1h&hide_quic_cancel=1", "", "secret", lan)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "ERROR  sing-box  "+cancel+"\n") {
+		t.Fatalf("export did not retain the original error: %d %s", w.Code, w.Body)
+	}
+}

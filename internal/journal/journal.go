@@ -252,13 +252,17 @@ func (j *Journal) Subscribe() (<-chan Entry, func()) {
 
 // Query combines free text, exact field filters, and older-page pagination.
 type Query struct {
-	Text    string            // Case-insensitive substring across all fields.
-	Filters map[string]string // Field name to exact value.
-	Before  uint64            // Only smaller IDs, for older-page pagination.
-	Limit   int
+	Text           string            // Case-insensitive substring across all fields.
+	Filters        map[string]string // Field name to exact value.
+	Before         uint64            // Only smaller IDs, for older-page pagination.
+	Limit          int
+	HideQUICCancel bool // Omit exact sing-box remote stream cancellations with code zero.
 }
 
 func (q Query) match(e *Entry) bool {
+	if q.HideQUICCancel && e.Level == "ERROR" && e.Source == "sing-box" && reQUICCancel.MatchString(e.Message) {
+		return false
+	}
 	for k, v := range q.Filters {
 		if v != "" && e.field(k) != v {
 			return false

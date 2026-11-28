@@ -8,6 +8,23 @@ import { manualConnection } from '../src/connectionDraft.ts'
 import { routerInterfaceName } from '../src/routerInterface.ts'
 import { snapshotBundledPreset, stageBundledPreset } from '../src/presetDraft.ts'
 import type { Connection } from '../src/types.ts'
+import { isRemoteQUICCancel } from '../src/journal.ts'
+
+test('the system journal hides only exact remote QUIC cancellations before pagination', async () => {
+  const cancel = 'connection: connection upload closed: stream 276 canceled by remote with error code 0'
+  const entry = { id: 1, time: '2026-01-01T00:00:00Z', level: 'ERROR', source: 'sing-box', message: cancel }
+  assert.equal(isRemoteQUICCancel(entry), true)
+  assert.equal(isRemoteQUICCancel({ ...entry, message: cancel.replace('upload', 'download') }), true)
+  assert.equal(isRemoteQUICCancel({ ...entry, message: cancel.replace('remote', 'local') }), false)
+  assert.equal(isRemoteQUICCancel({ ...entry, message: cancel.replace(/0$/, '1') }), false)
+  assert.equal(isRemoteQUICCancel({ ...entry, message: `${cancel}\n` }), false)
+  assert.equal(isRemoteQUICCancel({ ...entry, source: 'keenproxy' }), false)
+  const filtered = await api.journal('system', { hide_quic_cancel: '1', level: 'ERROR', limit: 1 })
+  assert.deepEqual(filtered.entries.map(e => e.message), ['connection: connection upload closed: i/o timeout'])
+  assert.equal(filtered.has_more, false)
+  const all = await api.journal('system', { level: 'ERROR' })
+  assert.ok(all.entries.some(e => e.message === cancel && e.level === 'ERROR'))
+})
 
 async function readConfigExport(redacted = false) {
   const url = api.configExportURL(redacted)

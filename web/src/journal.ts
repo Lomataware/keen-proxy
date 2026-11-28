@@ -1,5 +1,11 @@
 import type { JournalEntry } from './types'
 
+// Keep this exact diagnostic in sync with the server's journal query.
+export function isRemoteQUICCancel(entry: JournalEntry): boolean {
+  return entry.level === 'ERROR' && entry.source === 'sing-box' &&
+    /^connection: connection (upload|download) closed: stream [0-9]+ canceled by remote with error code 0(?![\s\S])/.test(entry.message ?? '')
+}
+
 // Remove a client port or IPv6 brackets while preserving bare IPv6 addresses.
 export function clientIP(value = ''): string {
   if (value.startsWith('['))

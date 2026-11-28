@@ -16,6 +16,7 @@ export const redesignRu = {
   unchanged: 'Остальные группы не изменятся.',
   currentRoute: 'Маршрут в черновике',
   grouped: 'Группировать повторы',
+  hideQUICCancel: 'Скрыть удалённые отмены QUIC-потока с кодом 0',
   groupHint:
     'Окно 30 секунд · счётчик показывает соединения в загруженных записях',
   connections: 'Соединений',
@@ -174,6 +175,7 @@ export const redesignEn: Record<keyof typeof redesignRu, string> = {
   unchanged: 'Other groups remain unchanged.',
   currentRoute: 'Draft route',
   grouped: 'Group repeats',
+  hideQUICCancel: 'Hide remote QUIC stream cancellations with code 0',
   groupHint: '30-second windows · counts connections in loaded records',
   connections: 'Connections',
   chosen: 'Route selected',
