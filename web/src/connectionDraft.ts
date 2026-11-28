@@ -373,6 +373,13 @@ export function editedConnection(previous: Connection | null | undefined, next: 
   return edited
 }
 
+// Delete by ID from the canonical draft array. Display lists may be filtered
+// copies (subscription members are hidden), and splicing those loses the edit.
+export function removeConnection(connections: Connection[], id: string): void {
+  const index = connections.findIndex((c) => c.id === id)
+  if (index >= 0) connections.splice(index, 1)
+}
+
 // Multiple exported tunnels require an explicit choice; never import the first silently.
 export function selectAmneziaProfile(profiles: Connection[], chosen: number | null): Connection {
   const index = chosen === null && profiles.length === 1 ? 0 : chosen

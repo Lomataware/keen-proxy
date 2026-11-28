@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 const vlessLink = "vless://11111111-2222-3333-4444-555555555555@example.com:443?security=tls&sni=example.com&type=tcp#Server%20One"
@@ -164,5 +165,22 @@ func TestFetchErrors(t *testing.T) {
 	}
 	if _, _, err := Fetch(context.Background(), "ftp://example.com"); err == nil {
 		t.Error("non-HTTP scheme accepted")
+	}
+}
+
+func TestFetchErrorDoesNotLeakURL(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(500 * time.Millisecond)
+	}))
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	_, _, err := Fetch(ctx, srv.URL+"/sub/TOKEN-SECRET-123?token=TOKEN-SECRET-123")
+	if err == nil {
+		t.Fatal("expected a timeout error")
+	}
+	// The error outlives the URL in the status API, journal, and exports.
+	if strings.Contains(err.Error(), "TOKEN-SECRET-123") {
+		t.Errorf("fetch error leaks the provider token: %v", err)
 	}
 }

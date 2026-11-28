@@ -1,9 +1,15 @@
 package daemon
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/sagernet/sing-box/adapter"
 	"github.com/ordo-systems/keen-proxy/internal/compile"
 	"github.com/ordo-systems/keen-proxy/internal/model"
 	"github.com/ordo-systems/keen-proxy/internal/subscription"
@@ -242,6 +248,168 @@ func TestFetchBackoff(t *testing.T) {
 	}
 	if fetchBackoff(1) != 30*time.Second {
 		t.Errorf("first backoff: %v", fetchBackoff(1))
+	}
+}
+
+// selectorNow reports the member the live engine currently routes through.
+func selectorNow(t *testing.T, d *Daemon, tag string) string {
+	t.Helper()
+	o, _, ok := d.eng.Outbound(tag)
+	if !ok {
+		t.Fatalf("selector %q not running", tag)
+	}
+	g, ok := o.(adapter.OutboundGroup)
+	if !ok {
+		t.Fatalf("%q is not an outbound group", tag)
+	}
+	sel := g.Selected("tcp")
+	if sel == nil {
+		return ""
+	}
+	return sel.Tag()
+}
+
+func TestManualSelectionSwitchesBackToFirstMember(t *testing.T) {
+	d := New(Options{RuleSetDir: t.TempDir()})
+	cfg := stageConfig()
+	cfg.Subscriptions[0].Mode = model.SubscriptionManual
+	cfg, _ = stageRefreshedConfig(cfg, "feed", parseServers(t, linkA, linkB))
+	members := cfg.SubscriptionMembers("feed")
+	if len(members) != 2 {
+		t.Fatalf("members: %v", members)
+	}
+	first, second := members[0], members[1]
+	cfg.Subscriptions[0].Selected = second
+	d.cfg = cfg
+
+	// Apply only the outbounds, like the other live-engine tests.
+	applyOutbounds := func() bool {
+		t.Helper()
+		out, err := compile.Compile(compile.Input{Config: cfg, RuleSetDir: d.opt.RuleSetDir})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var compiled map[string]json.RawMessage
+		if err := json.Unmarshal(out.SingBox, &compiled); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.Marshal(map[string]json.RawMessage{"outbounds": compiled["outbounds"]})
+		if err != nil {
+			t.Fatal(err)
+		}
+		restarted, err := d.eng.Apply(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.subChains = out.Subscriptions
+		return restarted
+	}
+	applyOutbounds()
+	defer d.eng.Close()
+	d.reselectLocked()
+	if got := selectorNow(t, d, compile.SubscriptionTagPrefix+"feed"); got != second {
+		t.Fatalf("initial manual selection: engine routes via %q, want %q", got, second)
+	}
+
+	// Selecting the first member again changes no engine bytes; the live
+	// selector must still move back from second to first.
+	cfg.Subscriptions[0].Selected = first
+	if restarted := applyOutbounds(); restarted {
+		t.Fatal("manual selection must not restart the engine")
+	}
+	d.reselectLocked()
+	if got := selectorNow(t, d, compile.SubscriptionTagPrefix+"feed"); got != first {
+		t.Errorf("B -> A without restart: engine still routes via %q, want %q", got, first)
+	}
+	if d.active["feed"] != first {
+		t.Errorf("status active = %q, want %q", d.active["feed"], first)
+	}
+}
+
+func TestRefreshRejectedByValidationKeepsConfig(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	d := New(Options{RuleSetDir: dir, ConfigPath: cfgPath})
+	cfg := stageConfig()
+	cfg.DNS.Route = "connection"
+	cfg.DNS.Connection = "feed"
+	cfg.DNS.Failure = "strict"
+	cfg.DNS.Upstreams = []string{"https://dns.example/dns-query"}
+	cfg.DNS.Bootstrap = map[string]string{"dns.example": "127.0.0.1"}
+	cfg.Defaults()
+	// An empty feed is a valid strict-DNS target today.
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("empty feed must be valid for strict DNS: %v", err)
+	}
+	d.cfg = cfg
+	before, err := cfg.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The feed then materializes an engine-valid outbound that strict DNS
+	// forbids; applying it must fail before any runtime or disk change.
+	next, changed := stageRefreshedConfig(cfg, "feed", []subscription.Server{{
+		Name: "st", Outbound: map[string]any{"type": "shadowtls", "server": "st.example", "server_port": 443, "version": 3, "password": "pw"},
+	}})
+	if !changed {
+		t.Fatal("materialization must report a change")
+	}
+	if err := d.applySubscriptionConfigLocked(context.Background(), next, "feed", "periodic"); err == nil {
+		t.Fatal("validation must reject the shadowtls member for strict DNS")
+	}
+	if d.cfg != cfg {
+		t.Error("rejected refresh replaced the live config")
+	}
+	after, err := d.cfg.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Error("rejected refresh changed the config")
+	}
+	if _, err := os.Stat(cfgPath); !os.IsNotExist(err) {
+		t.Error("rejected refresh persisted a config")
+	}
+}
+
+func TestApplyPendingSubscription(t *testing.T) {
+	dir := t.TempDir()
+	d := New(Options{RuleSetDir: dir, ConfigPath: filepath.Join(dir, "config.yaml")})
+	cfg := stageConfig()
+	cfg.DNS.Route = "connection"
+	cfg.DNS.Connection = "feed"
+	cfg.DNS.Failure = "strict"
+	cfg.DNS.Upstreams = []string{"https://dns.example/dns-query"}
+	cfg.DNS.Bootstrap = map[string]string{"dns.example": "127.0.0.1"}
+	cfg.Defaults()
+	d.cfg = cfg
+	ctx := context.Background()
+	if err := d.ApplyPendingSubscription(ctx, "missing"); err == nil {
+		t.Error("unknown subscription accepted")
+	}
+	if err := d.ApplyPendingSubscription(ctx, "feed"); err == nil {
+		t.Error("apply without a staged update accepted")
+	}
+	// Stage a candidate that validation rejects: the override must return the
+	// real failure, keep the staged list, and consume the force flag so later
+	// automatic retries wait for an idle window again.
+	st := d.subStateLocked("feed")
+	st.pending = &pendingSubscriptionUpdate{
+		servers: []subscription.Server{{Name: "st", Outbound: map[string]any{"type": "shadowtls", "server": "st.example", "server_port": 443, "version": 3, "password": "pw"}}},
+		since:   time.Now(),
+		reason:  "manual",
+	}
+	if err := d.ApplyPendingSubscription(ctx, "feed"); err == nil {
+		t.Fatal("invalid staged candidate must fail")
+	}
+	if st.pending == nil {
+		t.Fatal("failed apply dropped the staged list")
+	}
+	if st.pending.force {
+		t.Error("force survived the failed attempt into automatic retries")
+	}
+	if d.cfg != cfg {
+		t.Error("failed apply replaced the live config")
 	}
 }
 

@@ -7,6 +7,7 @@ import {
   connectionChain,
   copyConnection,
   editedConnection,
+  removeConnection,
 } from '../src/connectionDraft.ts'
 import { boundRouterInterface, editRouterInterface, routerInterfaceID, routerInterfaceName } from '../src/routerInterface.ts'
 import type { Connection } from '../src/types.ts'
@@ -541,6 +542,21 @@ test('fallback follows the selected profile rather than a different list entry',
   ]
   assert.equal(canFallback(list, 'a', 'b'), false)
 })
+test('deleting a standalone profile mutates the canonical draft, not a filtered display copy', () => {
+  const canonical: Connection[] = [
+    { id: 'plain', name: 'Plain', type: 'link' },
+    { id: 'feed-a', name: 'A', type: 'link', subscription: 'feed' },
+    { id: 'other', name: 'Other', type: 'link' },
+  ]
+  // The Connections view displays a filtered copy without subscription members.
+  const display = canonical.filter((c) => !c.subscription)
+  removeConnection(canonical, display[0]!.id)
+  assert.deepEqual(canonical.map((c) => c.id), ['feed-a', 'other'])
+  // Unknown IDs leave the draft untouched.
+  removeConnection(canonical, 'missing')
+  assert.equal(canonical.length, 2)
+})
+
 test('reimporting a profile keeps its disabled state and fallback', () => {
   const previous: Connection = {
     id: 'fi',

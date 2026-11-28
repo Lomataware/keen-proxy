@@ -22,12 +22,13 @@ import (
 )
 
 type fakeDaemon struct {
-	cfg        *model.Config
-	applied    *model.Config
-	applyCalls int
-	failErr    error
-	journals   journal.Set
-	limits     []int
+	cfg          *model.Config
+	applied      *model.Config
+	applyCalls   int
+	failErr      error
+	journals     journal.Set
+	limits       []int
+	pendingApply string
 }
 
 func (f *fakeDaemon) Journal(k journal.Kind) *journal.Journal { return f.journals[k] }
@@ -53,6 +54,15 @@ func (f *fakeDaemon) RefreshSubscription(_ context.Context, id string, _ bool) e
 	}
 	return nil
 }
+func (f *fakeDaemon) ApplyPendingSubscription(_ context.Context, id string) error {
+	if f.cfg.SubscriptionByID(id) == nil {
+		return errors.New("unknown subscription")
+	}
+	if id != f.pendingApply {
+		return errors.New("no pending update")
+	}
+	return nil
+}
 func (f *fakeDaemon) Devices() []daemon.Device {
 	return []daemon.Device{{MAC: "aa:bb:cc:dd:ee:ff", IP: "192.168.7.10"}}
 }
@@ -75,6 +85,9 @@ func do(t *testing.T, h http.Handler, method, path, body, token, remote string) 
 	t.Helper()
 	r := httptest.NewRequest(method, path, strings.NewReader(body))
 	r.RemoteAddr = remote
+	if body != "" {
+		r.Header.Set("Content-Type", "application/json")
+	}
 	if token != "" {
 		r.Header.Set("Authorization", "Bearer "+token)
 	}

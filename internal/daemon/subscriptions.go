@@ -261,8 +261,39 @@ func (d *Daemon) applyPendingLocked(ctx context.Context, id string) {
 	st.pending = nil
 	if err := d.applySubscriptionConfigLocked(ctx, next, id, p.reason); err != nil {
 		st.err = err.Error()
+		// A failed forced attempt must not carry permission to interrupt
+		// live traffic into later automatic retries.
+		p.force = false
 		st.pending = p // retry on the next tick
 	}
+}
+
+// ApplyPendingSubscription applies the staged server list now, bypassing the
+// idle gate for this one attempt. It never re-downloads the feed, so the
+// operator applies exactly the revision the panel showed, even if the provider
+// has since become unreachable or published another revision.
+func (d *Daemon) ApplyPendingSubscription(ctx context.Context, id string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.cfg == nil || d.closed {
+		return fmt.Errorf("daemon is not running")
+	}
+	if d.cfg.SubscriptionByID(id) == nil {
+		return fmt.Errorf("unknown subscription %q", id)
+	}
+	st := d.subs[id]
+	if st == nil || st.pending == nil {
+		return fmt.Errorf("subscription %q has no pending update", id)
+	}
+	st.pending.force = true
+	d.applyPendingLocked(ctx, id)
+	if st.pending != nil {
+		if st.err != "" {
+			return fmt.Errorf("%s", st.err)
+		}
+		return fmt.Errorf("subscription %q update is still pending", id)
+	}
+	return nil
 }
 
 // engineInputChangedLocked reports whether applying next would restart the
@@ -281,6 +312,12 @@ func (d *Daemon) engineInputChangedLocked(next *model.Config) bool {
 
 // applySubscriptionConfigLocked applies and saves a refreshed configuration.
 func (d *Daemon) applySubscriptionConfigLocked(ctx context.Context, cfg *model.Config, id, reason string) error {
+	// Compile assumes Validate already ran; a feed can materialize members
+	// that are engine-valid but forbidden for the current routing targets,
+	// and persisting those would break the next startup.
+	if err := cfg.Validate(); err != nil {
+		return err
+	}
 	if _, err := compile.Compile(compile.Input{Config: cfg, RuleSetDir: d.opt.RuleSetDir}); err != nil {
 		return err
 	}

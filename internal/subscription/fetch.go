@@ -2,6 +2,7 @@ package subscription
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -30,7 +31,7 @@ func Fetch(ctx context.Context, rawURL string) ([]byte, *Userinfo, error) {
 	req.Header.Set("User-Agent", "KeenProxy")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return nil, nil, fmt.Errorf("subscription download: %w", err)
+		return nil, nil, fmt.Errorf("subscription download: %w", withoutURL(err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -38,10 +39,21 @@ func Fetch(ctx context.Context, rawURL string) ([]byte, *Userinfo, error) {
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, MaxBodyBytes+1))
 	if err != nil {
-		return nil, nil, fmt.Errorf("subscription download: %w", err)
+		return nil, nil, fmt.Errorf("subscription download: %w", withoutURL(err))
 	}
 	if len(body) > MaxBodyBytes {
 		return nil, nil, fmt.Errorf("subscription response exceeds %d bytes", MaxBodyBytes)
 	}
 	return body, ParseUserinfo(resp.Header.Get("subscription-userinfo")), nil
+}
+
+// withoutURL strips the request URL from transport errors: provider tokens
+// live in the path or query, and these errors reach the status API, the audit
+// journal, and support exports long after the URL may have been replaced.
+func withoutURL(err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return ue.Err
+	}
+	return err
 }

@@ -295,7 +295,11 @@ func (d *Daemon) reselectLocked() {
 		} else if index(sc.Members, cur) < 0 {
 			cur = sc.Members[0]
 		}
-		if cur != sc.Members[0] && !d.eng.Select(sc.Tag, cur) {
+		// Select even when cur is the compiled default: after a runtime switch
+		// to another member the engine keeps that selection across an Apply
+		// with identical bytes, so skipping Select here would leave the live
+		// selector on the old server while status reports the new one.
+		if !d.eng.Select(sc.Tag, cur) {
 			cur = sc.Members[0]
 		}
 		d.active[sc.ID] = cur

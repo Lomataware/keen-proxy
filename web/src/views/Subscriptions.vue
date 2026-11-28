@@ -135,14 +135,29 @@ function setMode(s: Subscription, mode: SubscriptionMode) {
     delete s.selected
   }
 }
-async function refresh(s: Subscription, force = false) {
+async function refresh(s: Subscription) {
   busy.value[s.id] = true
   try {
-    await api.subscriptionRefresh(s.id, force)
+    await api.subscriptionRefresh(s.id)
     await store.load()
     await store.refreshStatus().catch(() => {})
     if (info(s)?.pending) message.info(t('subs.pending'))
     else message.success(t('subs.refreshed'))
+  } catch (e) {
+    message.error((e as Error).message)
+  } finally {
+    busy.value[s.id] = false
+  }
+}
+// Apply the staged revision without re-downloading: the provider may be
+// unreachable now, and a newer revision must not slip in unreviewed.
+async function applyNow(s: Subscription) {
+  busy.value[s.id] = true
+  try {
+    await api.subscriptionApply(s.id)
+    await store.load()
+    await store.refreshStatus().catch(() => {})
+    message.success(t('subs.refreshed'))
   } catch (e) {
     message.error((e as Error).message)
   } finally {
@@ -223,7 +238,7 @@ function userinfoText(s: Subscription): string {
     <NAlert v-if="info(s)?.pending" type="warning" style="margin-top: 8px">
       <div class="pending">
         <span>{{ t('subs.pending') }}</span>
-        <NButton size="small" type="warning" :loading="busy[s.id]" @click="refresh(s, true)">{{ t('subs.applyNow') }}</NButton>
+        <NButton size="small" type="warning" :loading="busy[s.id]" @click="applyNow(s)">{{ t('subs.applyNow') }}</NButton>
       </div>
     </NAlert>
 

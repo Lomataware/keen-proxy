@@ -29,6 +29,7 @@ import { api } from '../api'
 import { useStats } from '../useStats'
 import { ago, bits, bytes, duration, mbit } from '../format'
 import { mask, protocolOf, serverOf } from '../conn'
+import { removeConnection } from '../connectionDraft'
 import { boundRouterInterface } from '../routerInterface'
 import { countryName, flag } from '../countries'
 import type { Connection } from '../types'
@@ -375,7 +376,7 @@ function remove() {
     positiveText: t('common.delete'),
     negativeText: t('common.cancel'),
     onPositiveClick: () => {
-      list.value.splice(list.value.indexOf(c), 1)
+      removeConnection(cfg.value.connections!, c.id)
     },
   })
 }

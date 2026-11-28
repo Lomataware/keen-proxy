@@ -16,6 +16,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"mime"
 	"net"
 	"net/http"
 	"net/netip"
@@ -51,6 +52,9 @@ type Daemon interface {
 	// RefreshSubscription downloads one feed now; force applies a changed
 	// server list even while connections are active.
 	RefreshSubscription(ctx context.Context, id string, force bool) error
+	// ApplyPendingSubscription applies the staged server list immediately
+	// without re-downloading the feed.
+	ApplyPendingSubscription(ctx context.Context, id string) error
 	Status(ctx context.Context) daemon.Status
 	Devices() []daemon.Device
 	Stats(withSeries bool) stats.Snapshot
@@ -138,6 +142,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/links/parse", s.auth(s.parseLink))
 	mux.Handle("POST /api/subscriptions/preview", s.auth(s.subscriptionPreview))
 	mux.Handle("POST /api/subscriptions/refresh", s.auth(s.subscriptionRefresh))
+	mux.Handle("POST /api/subscriptions/apply", s.auth(s.subscriptionApply))
 	mux.Handle("POST /api/amnezia/import", s.auth(s.amneziaImport))
 	mux.Handle("GET /api/stats", s.auth(s.stats))
 	mux.Handle("GET /api/stats/hosts", s.auth(s.hosts))
@@ -392,9 +397,29 @@ func (s *Server) parseLink(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// subscriptionGuard rejects cross-origin browser requests and non-JSON bodies
+// before a subscription handler performs router-side I/O: s.auth admits
+// tokenless LAN peers, so a page open on such a client must not be able to
+// trigger feed downloads or forced refreshes.
+func subscriptionGuard(w http.ResponseWriter, r *http.Request) bool {
+	if err := browserOrigin.Check(r); err != nil {
+		writeError(w, http.StatusForbidden, "cross-origin subscription request denied")
+		return false
+	}
+	media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || media != "application/json" {
+		writeError(w, http.StatusUnsupportedMediaType, "expected Content-Type: application/json")
+		return false
+	}
+	return true
+}
+
 // subscriptionPreview downloads and parses a feed without touching the draft,
 // so the creation dialog can show what a subscription URL contains.
 func (s *Server) subscriptionPreview(w http.ResponseWriter, r *http.Request) {
+	if !subscriptionGuard(w, r) {
+		return
+	}
 	var req struct {
 		URL string `json:"url"`
 	}
@@ -432,6 +457,9 @@ func (s *Server) subscriptionPreview(w http.ResponseWriter, r *http.Request) {
 
 // subscriptionRefresh triggers an immediate feed download for one subscription.
 func (s *Server) subscriptionRefresh(w http.ResponseWriter, r *http.Request) {
+	if !subscriptionGuard(w, r) {
+		return
+	}
 	var req struct {
 		ID    string `json:"id"`
 		Force bool   `json:"force"`
@@ -444,6 +472,27 @@ func (s *Server) subscriptionRefresh(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	ctx = daemon.WithActor(ctx, daemon.Actor{Who: "user", From: clientIP(r)})
 	if err := s.D.RefreshSubscription(ctx, strings.TrimSpace(req.ID), req.Force); err != nil {
+		writeError(w, http.StatusUnprocessableEntity, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// subscriptionApply applies the staged feed revision without re-downloading it,
+// so the override works even when the provider has become unreachable.
+func (s *Server) subscriptionApply(w http.ResponseWriter, r *http.Request) {
+	if !subscriptionGuard(w, r) {
+		return
+	}
+	var req struct {
+		ID string `json:"id"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 8<<10)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request")
+		return
+	}
+	ctx := daemon.WithActor(r.Context(), daemon.Actor{Who: "user", From: clientIP(r)})
+	if err := s.D.ApplyPendingSubscription(ctx, strings.TrimSpace(req.ID)); err != nil {
 		writeError(w, http.StatusUnprocessableEntity, err.Error())
 		return
 	}
