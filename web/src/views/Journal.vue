@@ -31,7 +31,7 @@ import {
   Shield,
 } from '@lucide/vue'
 import { api } from '../api'
-import { clientIP, groupRoutes, isRemoteQUICCancel, type RouteGroup } from '../journal'
+import { appendJournalPage, clientIP, groupRoutes, isRemoteQUICCancel, type RouteGroup } from '../journal'
 import { firewallJournalEntry } from '../firewallJournal'
 import { store, targetLabel } from '../store'
 import type { JournalEntry, JournalKind } from '../types'
@@ -134,27 +134,58 @@ function dateTime(iso: string) {
 }
 
 let loadSequence = 0
+let olderCapacity: number | undefined
+let historyCursor: number | undefined
+
+// A trimmed window may lose the server boundary. Rewind only to a retained
+// row at or above it; a delayed SSE row below it must not skip history.
+function rewindHistoryCursor() {
+  const cursor = historyCursor
+  if (cursor === undefined) return
+  let oldest = Infinity
+  for (const { id } of entries.value) {
+    if (id === cursor) return
+    if (id > cursor && id < oldest) oldest = id
+  }
+  if (oldest !== Infinity) historyCursor = oldest
+}
+
 // Ignore older page responses after filters change or the component unmounts.
 async function load(more = false) {
+  if (more && loading.value) return
+  const before = more ? historyCursor : undefined
+  if (more && before === undefined) return
   const seq = ++loadSequence
+  const capacity = Math.max(limit.value, entries.value.length)
+  olderCapacity = more ? capacity + limit.value : undefined
   loading.value = true
   try {
     const page = await api.journal(kind.value, {
       q: search.value.trim(),
       limit: limit.value,
-      before: more ? entries.value.at(-1)?.id : undefined,
+      before,
       ...filters,
       hide_quic_cancel: kind.value === 'system' && hideQUICCancel.value ? '1' : undefined,
     })
     if (seq !== loadSequence) return
-    entries.value = more ? [...entries.value, ...page.entries] : page.entries
+    entries.value = more ? appendJournalPage(entries.value, page.entries) : page.entries
+    historyCursor = page.entries.at(-1)?.id ?? before
     hasMore.value = page.has_more
     facets.value = page.facets
     missed.value = 0
   } catch (e) {
-    if (seq === loadSequence) message.error((e as Error).message)
+    if (seq === loadSequence) {
+      if (more && entries.value.length > capacity) {
+        entries.value = entries.value.slice(0, capacity)
+        rewindHistoryCursor()
+      }
+      message.error((e as Error).message)
+    }
   } finally {
-    if (seq === loadSequence) loading.value = false
+    if (seq === loadSequence) {
+      olderCapacity = undefined
+      loading.value = false
+    }
   }
 }
 
@@ -194,10 +225,17 @@ function connect() {
       missed.value++
       return
     }
-    entries.value = [e, ...entries.value].slice(
-      0,
-      Math.max(limit.value, entries.value.length),
-    )
+    // Keep the cursor during a bounded burst. On overflow invalidate the
+    // delayed response and rewind the cursor to the retained history window.
+    let capacity = olderCapacity ?? Math.max(limit.value, entries.value.length)
+    if (olderCapacity !== undefined && entries.value.length >= olderCapacity) {
+      capacity = olderCapacity - limit.value
+      olderCapacity = undefined
+      loadSequence++
+      loading.value = false
+    }
+    entries.value = [e, ...entries.value.slice(0, capacity - 1)]
+    if (entries.value.length === capacity && olderCapacity === undefined) rewindHistoryCursor()
     fresh.value.add(e.id)
     setTimeout(() => fresh.value.delete(e.id), 1500)
   }

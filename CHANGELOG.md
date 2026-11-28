@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Hide exact sing-box remote QUIC stream cancellations with code zero by default in the System journal view. The checkbox restores them; stored records and exports are unchanged.
+- Preserve the journal page boundary when live records arrive during an older-page request.
 - Keep TCP DNS in the DNS frontend after firewall repair, use the bound DNS port when it is allocated dynamically, and exclude IPv6 peers from IPv4 firewall rules.
 - Preserve existing TPROXY policy routes when activating TPROXY, and restore the previous firewall plan even if the Apply request is canceled.
 - Reject null, trailing JSON documents, and oversized configuration requests without replacing the current configuration.

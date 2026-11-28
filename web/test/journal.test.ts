@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { clientIP, groupRoutes } from '../src/journal.ts'
+import { appendJournalPage, clientIP, groupRoutes } from '../src/journal.ts'
 import type { JournalEntry } from '../src/types.ts'
 const entry = (
   id: number,
@@ -15,6 +15,13 @@ const entry = (
   outbound: 'one',
   rule: 'Steam',
   ...extra,
+})
+
+test('older journal pages preserve live rows and do not overwrite their repeat counts', () => {
+  const live = [entry(1), entry(2, { count: 2 }), entry(6), entry(5), entry(4), entry(3)]
+  const merged = appendJournalPage(live, [entry(2), entry(1)])
+  assert.deepEqual(merged.map(e => e.id), [6, 5, 4, 3, 2, 1])
+  assert.equal(merged.at(-2)?.count, 2)
 })
 test('same route in fixed window merges ephemeral ports without mutating input', () => {
   const a = entry(1),
