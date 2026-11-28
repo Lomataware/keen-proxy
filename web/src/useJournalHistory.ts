@@ -1,11 +1,12 @@
-import { ref, type Ref } from 'vue'
-import { appendJournalPage } from './journal.ts'
-import type { JournalEntry, JournalPage } from './types.ts'
+import { computed, ref, type Ref } from 'vue'
+import { appendJournalPage, isRemoteQUICCancel } from './journal.ts'
+import type { JournalEntry, JournalKind, JournalPage } from './types.ts'
 
 // Keep the server's history boundary independent of the live display order.
 export function useJournalHistory(
   limit: Readonly<Ref<number>>,
-  fetchPage: (before: number | undefined) => Promise<JournalPage>,
+  kind: () => JournalKind,
+  fetchPage: (before: number | undefined, hideQUICCancel: '1' | undefined) => Promise<JournalPage>,
   reportError: (error: Error) => void,
 ) {
   const entries = ref<JournalEntry[]>([])
@@ -13,6 +14,8 @@ export function useJournalHistory(
   const hasMore = ref(false)
   const loading = ref(false)
   const missed = ref(0)
+  const hideQUICCancel = ref(true)
+  const hidesCancel = computed(() => kind() === 'system' && hideQUICCancel.value)
   let loadSequence = 0
   let olderCapacity: number | undefined
   let historyCursor: number | undefined
@@ -45,7 +48,7 @@ export function useJournalHistory(
     refresh = pending
     loading.value = true
     try {
-      const page = await fetchPage(before)
+      const page = await fetchPage(before, hidesCancel.value ? '1' : undefined)
       if (seq !== loadSequence) return
       const merged = more
         ? appendJournalPage(entries.value, page.entries)
@@ -81,9 +84,25 @@ export function useJournalHistory(
     }
   }
 
+  async function setHideQUICCancel(hide: boolean) {
+    if (hide === hideQUICCancel.value) return
+    hideQUICCancel.value = hide
+    if (kind() !== 'system') return
+    if (hide) entries.value = entries.value.filter(entry => !isRemoteQUICCancel(entry))
+    await load()
+  }
+
   // Return true for genuinely new visible rows so callers can highlight them.
   function receive(entry: JournalEntry, live: boolean) {
-    const i = entries.value.findIndex(row => row.id === entry.id)
+    if (hidesCancel.value && isRemoteQUICCancel(entry)) return false
+    const rows = entries.value
+    let i = 0
+    let end = rows.length
+    while (i < end) {
+      const mid = (i + end) >>> 1
+      if (rows[mid]!.id > entry.id) i = mid + 1
+      else end = mid
+    }
     if (live && refresh) {
       // Keep only entries accepted by the current view after the request began.
       // A burst keeps only the newest IDs, even if SSE delivery is out of order.
@@ -95,8 +114,8 @@ export function useJournalHistory(
         refresh.overflow = true
       }
     }
-    if (i >= 0) {
-      entries.value[i] = entry
+    if (rows[i]?.id === entry.id) {
+      rows[i] = entry
       return false
     }
     if (!live) {
@@ -110,10 +129,14 @@ export function useJournalHistory(
       invalidate()
       loading.value = false
     }
-    entries.value = [entry, ...entries.value.slice(0, capacity - 1)]
-    if (entries.value.length === capacity && olderCapacity === undefined) rewindHistoryCursor()
-    return true
+    const visible = i < capacity
+    if (!visible && rows.length <= capacity) return false
+    const next = rows.slice(0, visible ? capacity - 1 : capacity)
+    if (visible) next.splice(i, 0, entry)
+    entries.value = next
+    if (next.length === capacity && olderCapacity === undefined) rewindHistoryCursor()
+    return visible
   }
 
-  return { entries, facets, hasMore, loading, missed, load, receive, invalidate }
+  return { entries, facets, hasMore, loading, missed, hideQUICCancel, setHideQUICCancel, load, receive, invalidate }
 }
