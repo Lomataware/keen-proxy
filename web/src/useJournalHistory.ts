@@ -16,6 +16,7 @@ export function useJournalHistory(
   let loadSequence = 0
   let olderCapacity: number | undefined
   let historyCursor: number | undefined
+  let refresh: { live: Map<number, JournalEntry>; overflow: boolean } | undefined
 
   function rewindHistoryCursor() {
     const cursor = historyCursor
@@ -30,6 +31,7 @@ export function useJournalHistory(
 
   function invalidate() {
     loadSequence++
+    refresh = undefined
   }
 
   async function load(more = false) {
@@ -39,13 +41,27 @@ export function useJournalHistory(
     const seq = ++loadSequence
     const capacity = Math.max(limit.value, entries.value.length)
     olderCapacity = more ? capacity + limit.value : undefined
+    const pending = more ? undefined : { live: new Map<number, JournalEntry>(), overflow: false }
+    refresh = pending
     loading.value = true
     try {
       const page = await fetchPage(before)
       if (seq !== loadSequence) return
-      entries.value = more ? appendJournalPage(entries.value, page.entries) : page.entries
-      historyCursor = page.entries.at(-1)?.id ?? before
-      hasMore.value = page.has_more
+      const merged = more
+        ? appendJournalPage(entries.value, page.entries)
+        : pending?.live.size
+          ? appendJournalPage([...pending.live.values()], page.entries)
+          : page.entries
+      if (pending?.overflow) {
+        // Re-fetch below the retained window rather than jumping over evicted rows.
+        entries.value = merged.slice(0, limit.value)
+        historyCursor = entries.value.at(-1)?.id
+        hasMore.value = true
+      } else {
+        entries.value = merged
+        historyCursor = page.entries.at(-1)?.id ?? before
+        hasMore.value = page.has_more
+      }
       facets.value = page.facets
       missed.value = 0
     } catch (e) {
@@ -59,6 +75,7 @@ export function useJournalHistory(
     } finally {
       if (seq === loadSequence) {
         olderCapacity = undefined
+        refresh = undefined
         loading.value = false
       }
     }
@@ -67,6 +84,17 @@ export function useJournalHistory(
   // Return true for genuinely new visible rows so callers can highlight them.
   function receive(entry: JournalEntry, live: boolean) {
     const i = entries.value.findIndex(row => row.id === entry.id)
+    if (live && refresh) {
+      // Keep only entries accepted by the current view after the request began.
+      // A burst keeps only the newest IDs, even if SSE delivery is out of order.
+      refresh.live.set(entry.id, entry)
+      if (refresh.live.size > limit.value) {
+        let oldest = entry.id
+        for (const id of refresh.live.keys()) oldest = Math.min(oldest, id)
+        refresh.live.delete(oldest)
+        refresh.overflow = true
+      }
+    }
     if (i >= 0) {
       entries.value[i] = entry
       return false
