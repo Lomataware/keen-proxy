@@ -443,6 +443,22 @@ test('WireGuard optional values and SOCKS credentials survive manual entry', () 
   assert.equal(socks.password, ' example ')
   assert.equal(socks.version, '5')
 })
+test('manual WireGuard entry defaults bare host prefixes and keeps explicit ones', () => {
+  const fields = {
+    ...base,
+    protocol: 'wireguard',
+    privateKey: 'a',
+    peerKey: 'b',
+    endpoint: 'vpn.example.test:51820',
+  }
+  const wg = manualConnection({
+    ...fields,
+    address: '10.1.0.2, 2001:db8::2, 10.2.0.3/24, 2001:db8:1::2/64',
+  }).wireguard!
+  assert.deepEqual(wg.address, ['10.1.0.2/32', '2001:db8::2/128', '10.2.0.3/24', '2001:db8:1::2/64'])
+  assert.equal(wg.peer.endpoint, 'vpn.example.test:51820')
+  assert.throws(() => manualConnection({ ...fields, address: '  ' }), /address/)
+})
 test('imports links and endpoint wrappers while rejecting malformed containers', () => {
   assert.equal(importConnections('vless://example', 'x.txt')[0]!.type, 'link')
   assert.deepEqual(

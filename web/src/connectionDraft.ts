@@ -88,12 +88,19 @@ function socksProfile(f: ManualFields): Profile {
   }
   return out
 }
+// wg-quick treats a bare address as a host route; explicit prefixes stay untouched.
+function hostPrefix(address: string): string {
+  if (ipv4(address)) return `${address}/32`
+  if (ipv6(address)) return `${address}/128`
+  return address
+}
 function manualWG(f: ManualFields): WireGuard {
   const wg: WireGuard = {
     private_key: required(f, 'privateKey').trim(),
     address: required(f, 'address')
       .split(/[,\s]+/)
-      .filter(Boolean),
+      .filter(Boolean)
+      .map(hostPrefix),
     peer: {
       public_key: required(f, 'peerKey').trim(),
       endpoint: required(f, 'endpoint').trim(),
@@ -142,10 +149,7 @@ const wgFields: Record<string, Record<string, WGSetter>> = {
       wg.private_key = value
     },
     address: (wg, value) => {
-      for (const address of commaList(value)) {
-        // Match wg-quick host prefixes without changing explicit CIDRs.
-        wg.address.push(ipv4(address) ? `${address}/32` : ipv6(address) ? `${address}/128` : address)
-      }
+      for (const address of commaList(value)) wg.address.push(hostPrefix(address))
     },
     mtu: (wg, value) => {
       wg.mtu = unsigned(value, 'MTU')

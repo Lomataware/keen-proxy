@@ -237,6 +237,7 @@ function renameTarget(from: string, to: string, cfg = store.state.config!) {
           />
           <div class="hint">{{ t('dialog.wgHint') }}</div>
           <div class="hint">{{ t('ui.confPolicy') }}</div>
+          <div class="hint">{{ t('ui.wgPortPolicy') }}</div>
         </NTabPane>
         <NTabPane name="amneziawg" tab="AmneziaWG (.conf)">
           <NInput

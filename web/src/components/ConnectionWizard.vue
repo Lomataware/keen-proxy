@@ -640,6 +640,7 @@ async function save() {
         </label>
         <p v-if="protocol === 'amneziawg'" class="muted">{{ t('ui.awgHint') }}</p>
         <p v-if="protocol === 'wireguard' || protocol === 'amneziawg'" class="muted">{{ t('ui.confPolicy') }}</p>
+        <p v-if="protocol === 'wireguard' && method === 'conf'" class="muted">{{ t('ui.wgPortPolicy') }}</p>
         <div class="form-grid">
           <label v-for="f in inputFields" :key="f.key" class="field"
             ><span>{{ f.label }}</span
@@ -790,6 +791,9 @@ async function save() {
         <p class="pill ok">{{ t('ui.formatOK') }}</p>
         <p class="muted">{{ t('ui.connectivityLater') }}</p>
         <p v-if="validated.type === 'amneziawg'" class="muted">{{ t('ui.confPolicy') }}</p>
+        <p v-if="validated.type === 'wireguard' && (method === 'file' || method === 'conf')" class="muted">
+          {{ t('ui.wgPortPolicy') }}
+        </p>
         <p v-if="method === 'file' || method === 'json'">
           {{ t('ui.importOnly') }}
         </p>
