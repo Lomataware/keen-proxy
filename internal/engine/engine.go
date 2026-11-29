@@ -140,6 +140,15 @@ func (e *Engine) ApplyPrepared(callCtx context.Context, config []byte, prepare f
 	if e.Tracker != nil {
 		instance.Router().AppendTracker(&drainTracker{ConnectionTracker: e.Tracker})
 	}
+	// Dependency preparation and construction can outlive the caller's
+	// deadline. A gated attempt must still be authorized at the swap.
+	if paused {
+		if err := callCtx.Err(); err != nil {
+			instance.Close()
+			cancel()
+			return false, err
+		}
+	}
 	// Close the old instance first because both instances bind the same ports.
 	e.closeLocked()
 	paused = false

@@ -120,36 +120,52 @@ func TestGatedSwapDeferralResumesAdmission(t *testing.T) {
 	}
 }
 
-func TestGatedSwapPreparationFailureResumesAdmission(t *testing.T) {
-	port := freePort(t)
-	addr := fmt.Sprintf("127.0.0.1:%d", port)
-	e := &Engine{}
-	t.Cleanup(func() { e.Close() })
-	if _, err := e.Apply(redirectConfig(port, "")); err != nil {
-		t.Fatal(err)
-	}
-	wantErr := errors.New("publish failed")
-	ctx := WithRestartGate(t.Context(), func() bool { return true })
-	var client net.Conn
-	prepare := func() error {
-		var err error
-		client, err = net.DialTimeout("tcp", addr, time.Second)
-		if err != nil {
-			return err
-		}
-		return wantErr
-	}
-	changed := redirectConfig(port, `,"dns":{"servers":[{"type":"local","tag":"d"}]}`)
-	if restarted, err := e.ApplyPrepared(ctx, changed, prepare); restarted || !errors.Is(err, wantErr) {
-		t.Fatalf("preparation failure must not replace the core: restarted=%t error=%v", restarted, err)
-	}
-	defer client.Close()
-	if err := client.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	var response [1]byte
-	if _, err := client.Read(response[:]); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
-		t.Fatalf("queued connection did not reach the original core's reject route: %v", err)
+func TestGatedSwapAbortedDuringPreparationResumesAdmission(t *testing.T) {
+	for _, name := range []string{"publication failure", "cancellation"} {
+		t.Run(name, func(t *testing.T) {
+			port := freePort(t)
+			addr := fmt.Sprintf("127.0.0.1:%d", port)
+			e := &Engine{}
+			t.Cleanup(func() { e.Close() })
+			if _, err := e.Apply(redirectConfig(port, "")); err != nil {
+				t.Fatal(err)
+			}
+			_, oldCore, _ := e.Outbound("direct")
+			wantErr := errors.New("publish failed")
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if name == "cancellation" {
+				wantErr = context.Canceled
+			}
+			var client net.Conn
+			changed := redirectConfig(port, `,"dns":{"servers":[{"type":"local","tag":"d"}]}`)
+			restarted, err := e.ApplyPrepared(WithRestartGate(ctx, func() bool { return true }), changed, func() error {
+				// Queue a TCP connection on the same socket while Accept is parked.
+				var err error
+				client, err = net.DialTimeout("tcp", addr, time.Second)
+				if err != nil {
+					return err
+				}
+				if name == "cancellation" {
+					cancel()
+					return nil
+				}
+				return wantErr
+			})
+			if client != nil {
+				defer client.Close()
+			}
+			if restarted || !errors.Is(err, wantErr) || errors.Is(err, ErrRestartDeferred) || oldCore.Err() != nil {
+				t.Fatalf("aborted preparation replaced the core: restarted=%t error=%v", restarted, err)
+			}
+			if err := client.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			var response [1]byte
+			if _, err := client.Read(response[:]); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatalf("queued connection did not reach the original core's reject route: %v", err)
+			}
+		})
 	}
 }
 
