@@ -26,8 +26,8 @@ type restartGateKey struct{}
 
 // WithRestartGate attaches a gate that ApplyCtx consults before closing the
 // old instance. Returning false aborts the restart with ErrRestartDeferred,
-// so a refresh never closes flows that started while the new core was being
-// built. With a gate, the old core stops admitting new flows and drains
+// so a refresh never closes flows that started while the replacement was
+// being prepared. With a gate, the old core stops admitting new flows and drains
 // in-flight admissions before the final check. An incomplete drain also
 // defers the restart.
 func WithRestartGate(ctx context.Context, gate func() bool) context.Context {
@@ -81,10 +81,39 @@ func (e *Engine) Apply(config []byte) (bool, error) {
 // ApplyCtx is Apply with a caller context that may carry a restart gate and a
 // post-start hook.
 func (e *Engine) ApplyCtx(callCtx context.Context, config []byte) (bool, error) {
+	return e.ApplyPrepared(callCtx, config, nil)
+}
+
+// ApplyPrepared publishes runtime dependencies after any restart gate succeeds
+// and before the new core reads its rule sets. prepare also runs on a no-restart
+// apply and must not call back into the engine while its mutex is held.
+func (e *Engine) ApplyPrepared(callCtx context.Context, config []byte, prepare func() error) (_ bool, err error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.box != nil && bytes.Equal(e.current, config) {
+		if prepare != nil {
+			return false, prepare()
+		}
 		return false, nil
+	}
+	var paused bool
+	if gate := restartGate(callCtx); e.box != nil && gate != nil {
+		if err := e.checkRestartGate(callCtx, gate); err != nil {
+			return false, err
+		}
+		paused = true
+		defer func() {
+			if paused {
+				if resumeErr := e.inbound.resume(); resumeErr != nil {
+					err = errors.Join(err, fmt.Errorf("resume interception listeners: %w", resumeErr))
+				}
+			}
+		}()
+	}
+	if prepare != nil {
+		if err := prepare(); err != nil {
+			return false, err
+		}
 	}
 	// A hook seeds runtime selections. Hold admission until it runs, even
 	// when restoring an instance after a failed replacement left no core.
@@ -111,15 +140,9 @@ func (e *Engine) ApplyCtx(callCtx context.Context, config []byte) (bool, error) 
 	if e.Tracker != nil {
 		instance.Router().AppendTracker(&drainTracker{ConnectionTracker: e.Tracker})
 	}
-	if gate := restartGate(callCtx); e.box != nil && gate != nil {
-		if err := e.checkRestartGate(callCtx, gate); err != nil {
-			instance.Close()
-			cancel()
-			return false, err
-		}
-	}
 	// Close the old instance first because both instances bind the same ports.
 	e.closeLocked()
+	paused = false
 	if err := instance.Start(); err != nil {
 		instance.Close()
 		cancel()

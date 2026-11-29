@@ -28,6 +28,7 @@ type fakeDaemon struct {
 	applied         *model.Config
 	applyCalls      int
 	failErr         error
+	afterApply      func(*model.Config) error
 	journals        journal.Set
 	limits          []int
 	pendingApply    string
@@ -48,6 +49,9 @@ func (f *fakeDaemon) Apply(_ context.Context, c *model.Config) error {
 		return err
 	}
 	f.applied, f.cfg = c, c
+	if f.afterApply != nil {
+		return f.afterApply(c)
+	}
 	return nil
 }
 func (f *fakeDaemon) Status(context.Context) daemon.Status { return daemon.Status{Mode: "redirect"} }
@@ -240,6 +244,29 @@ func TestPutConfigOpaqueRevision(t *testing.T) {
 	w = do(t, h, http.MethodPut, "/api/config", body, "secret", lan)
 	if w.Code != http.StatusConflict {
 		t.Fatalf("stale PUT: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestPutConfigReturnsCommittedConfigWhileSavePending(t *testing.T) {
+	s, d := newServer()
+	d.cfg.Revision = "boot-4:2"
+	d.afterApply = func(cfg *model.Config) error {
+		cfg.Revision = "boot-4:3"
+		cfg.Groups[0].Entries[0] = "canonical.example"
+		return errors.Join(daemon.ErrConfigNotSaved, errors.New("read-only file system"))
+	}
+
+	body := `{"revision":"boot-4:2","groups":[{"name":"g","target":"direct","entries":["example.com"]}]}`
+	w := do(t, s.Handler(), http.MethodPut, "/api/config", body, "secret", lan)
+	if w.Code != http.StatusOK {
+		t.Fatalf("live configuration with failed save: %d %s", w.Code, w.Body)
+	}
+	var cfg model.Config
+	if err := json.Unmarshal(w.Body.Bytes(), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Revision != "boot-4:3" || len(cfg.Groups) != 1 || !slices.Equal(cfg.Groups[0].Entries, []string{"canonical.example"}) {
+		t.Fatalf("PUT did not return the canonical committed configuration: %s", w.Body)
 	}
 }
 

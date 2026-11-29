@@ -323,60 +323,11 @@ func (t *Tracker) Snapshot(withSeries bool) Snapshot {
 	return snap
 }
 
-// ActiveCount counts live connections, ignoring resolved outbound tags in
-// exclude. The daemon uses it to find idle windows before engine restarts.
-func (t *Tracker) ActiveCount(exclude map[string]bool) int {
+// Idle reports whether the running core has any tracked flows.
+func (t *Tracker) Idle() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	n := 0
-	for c := range t.active {
-		if !exclude[c.out.tag] {
-			n++
-		}
-	}
-	return n
-}
-
-// HasActive reports whether tag currently carries at least one live flow.
-func (t *Tracker) HasActive(tag string) bool {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	for c := range t.active {
-		if c.out.tag == tag {
-			return true
-		}
-	}
-	return false
-}
-
-// IdleCountExcluding counts live flows, ignoring listed members that carry no
-// live flow of their own (a failed probe does not prove an established call is
-// dead). Exclusion and count share one lock: a member that admits a flow
-// between two separate checks must not slip past the idle gate. A nil list
-// counts every flow.
-func (t *Tracker) IdleCountExcluding(members []string) int {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	var exclude map[string]bool
-	if len(members) > 0 {
-		active := make(map[string]bool, len(members))
-		for c := range t.active {
-			active[c.out.tag] = true
-		}
-		exclude = make(map[string]bool, len(members))
-		for _, m := range members {
-			if !active[m] {
-				exclude[m] = true
-			}
-		}
-	}
-	n := 0
-	for c := range t.active {
-		if !exclude[c.out.tag] {
-			n++
-		}
-	}
-	return n
+	return len(t.active) == 0
 }
 
 // Retire drops history and host records for a tag once its last flow closes,

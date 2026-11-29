@@ -1,7 +1,6 @@
 package daemon
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
@@ -286,9 +285,7 @@ func applyBackoff(failures int) time.Duration {
 // applyPendingLocked applies a staged update once no live connection would be
 // dropped, or immediately when force carries the operator's revision-checked
 // confirmation. Metadata-only updates compile to identical engine input and
-// apply immediately. When every member is down, only members without live
-// flows are excluded: a failed probe does not prove an established call is
-// dead.
+// apply immediately. Failed health probes never exempt established flows.
 func (d *Daemon) applyPendingLocked(ctx context.Context, id string, force bool) error {
 	st := d.subs[id]
 	if st == nil || st.pending == nil || (!force && time.Now().Before(st.nextApplyRetry)) {
@@ -303,7 +300,7 @@ func (d *Daemon) applyPendingLocked(ctx context.Context, id string, force bool) 
 	}
 	st.pending = nil
 	err := d.applySubscriptionConfigLocked(ctx, next, id, p.reason, force)
-	if err != nil && !errors.Is(err, errConfigNotSaved) {
+	if err != nil && !errors.Is(err, ErrConfigNotSaved) {
 		if errors.Is(err, engine.ErrRestartDeferred) {
 			// The old core kept running; retry the same revision next tick.
 			st.pending = p
@@ -362,20 +359,6 @@ func (d *Daemon) ApplyPendingSubscription(ctx context.Context, id, configRevisio
 	return nil
 }
 
-// engineInputChangedLocked reports whether applying next would restart the
-// sing-box core, using the same byte comparison the engine applies.
-func (d *Daemon) engineInputChangedLocked(next *model.Config) bool {
-	prevOut, err := compile.Compile(compile.Input{Config: d.cfg, Neighbors: d.neighbors, RuleSetDir: d.opt.RuleSetDir})
-	if err != nil {
-		return true
-	}
-	nextOut, err := compile.Compile(compile.Input{Config: next, Neighbors: d.neighbors, RuleSetDir: d.opt.RuleSetDir})
-	if err != nil {
-		return true
-	}
-	return !bytes.Equal(prevOut.SingBox, nextOut.SingBox)
-}
-
 // applySubscriptionConfigLocked validates and activates a refreshed configuration.
 func (d *Daemon) applySubscriptionConfigLocked(ctx context.Context, cfg *model.Config, id, reason string, force bool) error {
 	// Compile assumes Validate already ran; a feed can materialize members
@@ -386,19 +369,6 @@ func (d *Daemon) applySubscriptionConfigLocked(ctx context.Context, cfg *model.C
 	}
 	if err := d.checkRefreshedConfigSizeLocked(cfg); err != nil {
 		return err
-	}
-	var gate func() bool
-	if !force && d.engineInputChangedLocked(cfg) {
-		var downMembers []string
-		if d.subscriptionDownLocked(id, time.Now()) {
-			downMembers = d.cfg.ActiveSubscriptionMembers(id)
-		}
-		// The engine pauses admission and drains in-flight flows before
-		// repeating the check. A new flow cannot slip into the core swap.
-		if d.stats.IdleCountExcluding(downMembers) > 0 {
-			return engine.ErrRestartDeferred
-		}
-		gate = func() bool { return d.stats.IdleCountExcluding(downMembers) == 0 }
 	}
 	// The real apply compiles with the current network topology. Do not
 	// classify failures from a topology-free preview as feed rejection.
@@ -420,18 +390,18 @@ func (d *Daemon) applySubscriptionConfigLocked(ctx context.Context, cfg *model.C
 	if err := engine.Validate(actx, validationRaw); err != nil {
 		return fmt.Errorf("%w: the core rejected the refreshed server list", errInvalidRevision)
 	}
-	if gate != nil {
-		actx = engine.WithRestartGate(actx, gate)
+	if !force {
+		actx = engine.WithRestartGate(actx, d.stats.Idle)
 	}
 	actx = WithActor(actx, Actor{Who: "subscription", From: id})
 	err = d.applyConfigLocked(actx, cfg, true)
-	if err != nil && !errors.Is(err, errConfigNotSaved) {
+	if err != nil && !errors.Is(err, ErrConfigNotSaved) {
 		return err
 	}
 	st := d.subStateLocked(id)
 	st.lastUpdated = time.Now()
 	st.err = ""
-	if errors.Is(err, errConfigNotSaved) {
+	if errors.Is(err, ErrConfigNotSaved) {
 		d.audit("subscription", "Subscription updated", id, "warn", "server list refreshed ("+reason+"); configuration save pending")
 		return err
 	}

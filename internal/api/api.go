@@ -327,8 +327,11 @@ func (s *Server) putConfig(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, err.Error())
 			return
 		}
-		writeError(w, http.StatusUnprocessableEntity, err.Error())
-		return
+		if !errors.Is(err, daemon.ErrConfigNotSaved) {
+			writeError(w, http.StatusUnprocessableEntity, err.Error())
+			return
+		}
+		// The configuration is live; /api/status reports the pending save.
 	}
 	// Return the snapshot this PUT committed (Apply stamped its revision), not
 	// a fresh Config() read: a background rotation committing between Apply and

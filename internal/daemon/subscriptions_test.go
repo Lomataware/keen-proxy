@@ -18,6 +18,7 @@ import (
 
 	"github.com/ordo-systems/keen-proxy/internal/compile"
 	"github.com/ordo-systems/keen-proxy/internal/model"
+	"github.com/ordo-systems/keen-proxy/internal/netfilter"
 	"github.com/ordo-systems/keen-proxy/internal/subscription"
 	"github.com/sagernet/sing-box/adapter"
 	M "github.com/sagernet/sing/common/metadata"
@@ -641,64 +642,77 @@ func TestInvalidRevisionRecoveryViaTick(t *testing.T) {
 	}
 }
 
-func TestIdleGateProtectsFlowsOnDownMembers(t *testing.T) {
-	d := New(Options{RuleSetDir: t.TempDir()})
-	cfg := stageConfig()
+func TestLateFlowDefersSubscriptionWithoutPublishing(t *testing.T) {
+	holdMemoryLimit(t)
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	runner := &recoveryFirewall{jumps: make(map[[3]string]bool), chains: make(map[[2]string]bool)}
+	d := newMemoryDaemon(t, path, runner)
+	t.Cleanup(d.shutdown)
+	cfg := quietConfig(t)
+	cfg.Subscriptions = []model.Subscription{{ID: "feed", URL: "https://feed.example/sub", Mode: model.SubscriptionAuto}}
 	cfg, _ = stageRefreshedConfig(cfg, "feed", parseServers(t, linkA, linkB))
-	cfg.Defaults()
-	d.cfg = cfg
-	members := cfg.SubscriptionMembers("feed")
-	now := time.Now()
-	for _, m := range members {
-		d.health[m] = &health{}
-		d.health[m].record(false, 0, "timeout", now.Add(-2*time.Minute))
+	if err := d.Apply(ctx, cfg); err != nil {
+		t.Fatal(err)
 	}
-	if !d.subscriptionDownLocked("feed", now) {
-		t.Fatal("all members must report down")
+	member := cfg.SubscriptionMembers("feed")[0]
+	for _, id := range cfg.SubscriptionMembers("feed") {
+		d.health[id] = &health{}
+		d.health[id].record(false, 0, "timeout", time.Now().Add(-2*time.Minute))
 	}
-	// A call through a probe-down member is still live: it must block the
-	// refresh instead of being excluded as dead.
-	client, inbound := net.Pipe()
-	defer client.Close()
-	meta := adapter.InboundContext{Destination: M.SocksaddrFrom(netip.MustParseAddr("198.51.100.7"), 443)}
-	flow := d.stats.RoutedConnection(context.Background(), inbound, meta, nil, tagOutbound{tag: members[0]})
+	if !d.subscriptionDownLocked("feed", time.Now()) {
+		t.Fatal("fixture did not mark all members down")
+	}
+	_, oldCore, ok := d.eng.Outbound(member)
+	if !ok {
+		t.Fatal("old member is not running")
+	}
+	file := filepath.Join(d.opt.RuleSetDir, "clients-full-obsolete.json")
+	if err := os.WriteFile(file, []byte("fixture"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	generation, attempts := d.domainGeneration.Load(), runner.attempts
 	st := d.subStateLocked("feed")
-	rotated := "vless://99999999-8888-7777-6666-555555555555@a.example:443?security=tls#A2"
-	st.pending = &pendingSubscriptionUpdate{servers: parseServers(t, rotated, linkB), since: time.Now(), reason: "periodic", revision: "rev"}
-	d.applyPendingLocked(context.Background(), "feed", false)
-	if st.pending == nil {
-		t.Fatal("live flow through a probe-down member must block the apply")
-	}
-	if d.cfg != cfg {
-		t.Error("blocked apply changed the live config")
-	}
-	// Once the flow closes the member counts as idle again.
-	flow.Close()
-	if d.stats.HasActive(members[0]) || d.stats.ActiveCount(nil) != 0 {
-		t.Error("closed flow still counted as active")
-	}
-}
-
-func TestIdleGateRecomputesExclusion(t *testing.T) {
-	d := New(Options{RuleSetDir: t.TempDir()})
-	// feed-a is probe-down and idle at snapshot time, so it is excluded.
-	// Exclusion and count share one tracker lock, and the gate re-derives the
-	// exclusion on every call, including the engine's final pre-swap check.
-	gate := func() bool { return d.stats.IdleCountExcluding([]string{"feed-a"}) == 0 }
-	if !gate() {
-		t.Fatal("idle excluded member must pass the gate")
-	}
-	// A flow admitted through the excluded member while the new core is
-	// being built must still block the swap.
+	pending := &pendingSubscriptionUpdate{servers: parseServers(t, linkB), since: time.Now(), reason: "periodic", revision: "rev"}
+	st.pending = pending
 	client, inbound := net.Pipe()
 	defer client.Close()
-	meta := adapter.InboundContext{Destination: M.SocksaddrFrom(netip.MustParseAddr("198.51.100.7"), 443)}
-	flow := d.stats.RoutedConnection(context.Background(), inbound, meta, nil, tagOutbound{tag: "feed-a"})
-	if gate() {
-		t.Fatal("flow admitted during the build must block the swap")
+	defer inbound.Close()
+	var flow net.Conn
+	readTopology := d.readTopology
+	d.readTopology = func(lan model.LAN) (netfilter.Topology, error) {
+		if flow == nil {
+			meta := adapter.InboundContext{Destination: M.SocksaddrFrom(netip.MustParseAddr("198.51.100.7"), 443)}
+			flow = d.stats.RoutedConnection(ctx, inbound, meta, nil, tagOutbound{tag: member})
+		}
+		return readTopology(lan)
+	}
+	if err := d.applyPendingLocked(ctx, "feed", false); err != nil {
+		t.Fatal(err)
+	}
+	if flow == nil {
+		t.Fatal("the attempt never reached topology preparation")
+	}
+	defer flow.Close()
+	after, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(before, after) || st.pending != pending || d.live.Load() != cfg || oldCore.Err() != nil {
+		t.Fatal("late flow did not preserve the active configuration, core, and staged list")
+	}
+	if d.domainGeneration.Load() != generation || runner.attempts != attempts {
+		t.Fatal("deferral republished dependencies or reinstalled interception")
+	}
+	if _, err := os.Stat(file); err != nil {
+		t.Fatalf("deferral pruned an existing rule file: %v", err)
 	}
 	flow.Close()
-	if !gate() {
-		t.Fatal("gate must pass again once the flow closes")
+	if err := d.applyPendingLocked(ctx, "feed", false); err != nil || st.pending != nil || oldCore.Err() == nil {
+		t.Fatalf("idle retry did not activate the staged replacement: %v", err)
+	}
+	if _, err := os.Stat(file); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("successful apply did not prune obsolete rule file: %v", err)
 	}
 }

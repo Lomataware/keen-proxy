@@ -120,6 +120,39 @@ func TestGatedSwapDeferralResumesAdmission(t *testing.T) {
 	}
 }
 
+func TestGatedSwapPreparationFailureResumesAdmission(t *testing.T) {
+	port := freePort(t)
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	e := &Engine{}
+	t.Cleanup(func() { e.Close() })
+	if _, err := e.Apply(redirectConfig(port, "")); err != nil {
+		t.Fatal(err)
+	}
+	wantErr := errors.New("publish failed")
+	ctx := WithRestartGate(t.Context(), func() bool { return true })
+	var client net.Conn
+	prepare := func() error {
+		var err error
+		client, err = net.DialTimeout("tcp", addr, time.Second)
+		if err != nil {
+			return err
+		}
+		return wantErr
+	}
+	changed := redirectConfig(port, `,"dns":{"servers":[{"type":"local","tag":"d"}]}`)
+	if restarted, err := e.ApplyPrepared(ctx, changed, prepare); restarted || !errors.Is(err, wantErr) {
+		t.Fatalf("preparation failure must not replace the core: restarted=%t error=%v", restarted, err)
+	}
+	defer client.Close()
+	if err := client.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var response [1]byte
+	if _, err := client.Read(response[:]); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("queued connection did not reach the original core's reject route: %v", err)
+	}
+}
+
 // A hook must seed selections before either a replacement or a restored core
 // (whose predecessor failed and left the engine empty) admits traffic.
 func TestPostStartHookRunsBeforeAdmission(t *testing.T) {

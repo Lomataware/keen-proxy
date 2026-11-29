@@ -85,7 +85,10 @@ if printf '%s\n' "$rules" | grep -qFx -- '-A PREROUTING -j KEENPROXY_UDP'; then
     echo 'REDIRECT left the TPROXY entry jump enabled' >&2
     exit 1
 fi
-apply /tmp/tproxy.json
+# Restoring TPROXY is a new edit, not a replay of the startup revision.
+api "$base/config" >/tmp/current.json
+sed 's/"mode"[[:space:]]*:[[:space:]]*"redirect"/"mode":"tproxy"/' /tmp/current.json >/tmp/restore-tproxy.json
+apply /tmp/restore-tproxy.json
 assert_active tproxy
 assert_tproxy_rule
 echo 'OpenWrt: saved TPROXY and TPROXY → REDIRECT → TPROXY passed'

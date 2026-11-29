@@ -100,51 +100,6 @@ func TestHostsTotalCountsFilteredMatchesBeforeLimit(t *testing.T) {
 	}
 }
 
-func TestHasActive(t *testing.T) {
-	tr := NewTracker()
-	if tr.HasActive("fi") {
-		t.Error("empty tracker reports an active tag")
-	}
-	a, b := net.Pipe()
-	defer b.Close()
-	meta := adapter.InboundContext{Destination: M.SocksaddrFrom(netip.MustParseAddr("198.51.100.9"), 443)}
-	c := tr.RoutedConnection(context.Background(), a, meta, nil, fakeOut{tag: "fi"})
-	if !tr.HasActive("fi") {
-		t.Error("live flow not reported active")
-	}
-	if tr.HasActive("other") {
-		t.Error("unrelated tag reported active")
-	}
-	c.Close()
-	if tr.HasActive("fi") {
-		t.Error("closed flow still reported active")
-	}
-}
-
-func TestIdleCountExcludingIsAtomic(t *testing.T) {
-	tr := NewTracker()
-	meta := adapter.InboundContext{Destination: M.SocksaddrFrom(netip.MustParseAddr("198.51.100.9"), 443)}
-	// An idle probe-down member is excluded; the count sees only live flows.
-	if tr.IdleCountExcluding([]string{"down"}) != 0 {
-		t.Error("idle excluded member must not count")
-	}
-	a, b := net.Pipe()
-	defer b.Close()
-	c := tr.RoutedConnection(context.Background(), a, meta, nil, fakeOut{tag: "down"})
-	// The same member now carries a live call: exclusion and count share one
-	// lock, so the flow cannot slip between the two checks.
-	if tr.IdleCountExcluding([]string{"down"}) != 1 {
-		t.Error("live flow through an excluded member must count")
-	}
-	if tr.IdleCountExcluding(nil) != 1 {
-		t.Error("nil exclusion counts every flow")
-	}
-	c.Close()
-	if tr.IdleCountExcluding([]string{"down"}) != 0 {
-		t.Error("closed flow still counts")
-	}
-}
-
 func TestRetireDropsIdleHistoryOnly(t *testing.T) {
 	tr := NewTracker()
 	meta := adapter.InboundContext{Destination: M.SocksaddrFrom(netip.MustParseAddr("198.51.100.9"), 443)}

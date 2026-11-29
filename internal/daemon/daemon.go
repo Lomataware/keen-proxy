@@ -351,7 +351,8 @@ func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context,
 // rejected instead of restoring old server credentials.
 var ErrStaleConfig = errors.New("configuration revision is stale")
 
-var errConfigNotSaved = errors.New("configuration applied but not saved")
+// ErrConfigNotSaved means the configuration committed and only its disk write failed.
+var ErrConfigNotSaved = errors.New("configuration applied but not saved")
 
 func (d *Daemon) nextRevisionLocked() string {
 	d.revisionSeq++
@@ -446,22 +447,19 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 			d.audit(by, "Configuration rejected", "config", "error", err.Error()+from)
 			return err
 		}
-		// A deferred idle-gate restart is not a failure: the old core kept
-		// running and the subscription retries on its next tick.
-		deferred := errors.Is(err, engine.ErrRestartDeferred)
+		if errors.Is(err, engine.ErrRestartDeferred) {
+			// The engine rejected the swap before dependency publication.
+			return err
+		}
 		details := err.Error()
 		restore := journalRestoreFailure(err)
 		var rollbackRestore *journal.RestoreDiagnostic
 		if activation != nil {
-			if !deferred {
-				d.log.Error("configuration failed to activate, interception remains inactive", "err", err)
-			}
+			d.log.Error("configuration failed to activate, interception remains inactive", "err", err)
 			d.restoreInactiveLocked(prev)
 			details += "; interception remains inactive"
 		} else if prev != nil {
-			if !deferred {
-				d.log.Error("new configuration failed to apply, restoring previous configuration", "err", err)
-			}
+			d.log.Error("new configuration failed to apply, restoring previous configuration", "err", err)
 			// The request may have been canceled after changing interception.
 			parent := d.runCtx
 			if parent == nil {
@@ -498,13 +496,11 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 				details += "; previous configuration restored"
 			}
 		}
-		if !deferred {
-			entry := journal.Entry{Actor: by, Action: "Configuration apply failed", Target: "config", Result: "error", Details: details + from}
-			if restore != nil || rollbackRestore != nil {
-				entry.FirewallApply = &journal.FirewallApplyDiagnostic{Restore: restore, RollbackRestore: rollbackRestore}
-			}
-			d.auditEntry(entry)
+		entry := journal.Entry{Actor: by, Action: "Configuration apply failed", Target: "config", Result: "error", Details: details + from}
+		if restore != nil || rollbackRestore != nil {
+			entry.FirewallApply = &journal.FirewallApplyDiagnostic{Restore: restore, RollbackRestore: rollbackRestore}
 		}
+		d.auditEntry(entry)
 		return err
 	}
 	d.neighborUpdatePending = false
@@ -544,7 +540,7 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 	go d.refreshConnCountries(context.Background())
 	if saveErr != nil {
 		d.audit(by, "Configuration applied but not saved", "config", "warn", saveErr.Error()+from)
-		return fmt.Errorf("%w: %w", errConfigNotSaved, saveErr)
+		return fmt.Errorf("%w: %w", ErrConfigNotSaved, saveErr)
 	}
 	action := "Apply configuration"
 	if save {
@@ -733,29 +729,33 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, to
 		return err
 	}
 	prev := d.cfg
-	// A new attempt may change the old plan's dependencies before it reaches iptables.
-	d.planPending = false
-	if err := d.stageMemoryLimit(cfg); err != nil {
-		return err
-	}
+	prepared := false
 	applied := false
 	defer func() {
-		if !applied {
+		if prepared && !applied {
 			debug.SetMemoryLimit(d.memoryActive)
 		}
 	}()
-	d.resetDomainGeneration()
-	if prev != nil && (d.rollbackPending != nil || !reflect.DeepEqual(prev.GeoIP, cfg.GeoIP)) {
-		d.reloadGeoLocked(cfg)
+	prepare := func() error {
+		if err := d.stageMemoryLimit(cfg); err != nil {
+			return err
+		}
+		prepared = true
+		// Publishing can change the old plan's dependencies before iptables.
+		d.planPending = false
+		d.resetDomainGeneration()
+		if prev != nil && (d.rollbackPending != nil || !reflect.DeepEqual(prev.GeoIP, cfg.GeoIP)) {
+			d.reloadGeoLocked(cfg)
+		}
+		d.cfg = cfg
+		d.coreRestarted = false
+		return d.publishCompiledLocked(out)
 	}
-	d.cfg = cfg
-	d.coreRestarted = false
-	if err := d.publishCompiledLocked(out); err != nil {
-		d.dependenciesPending = true
-		return err
-	}
-	if restarted, err := d.applyCoreLocked(ctx, out.SingBox); err != nil {
-		d.dependenciesPending = true
+	coreCtx := engine.WithPostStartHook(ctx, d.reselectWith)
+	if restarted, err := d.eng.ApplyPrepared(coreCtx, out.SingBox, prepare); err != nil {
+		if prepared {
+			d.dependenciesPending = true
+		}
 		return err
 	} else if restarted && prev != nil && d.startupBlocked == nil {
 		d.coreRestarted = true

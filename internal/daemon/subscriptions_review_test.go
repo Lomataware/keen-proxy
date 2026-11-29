@@ -142,7 +142,7 @@ func TestAppliedButUnsavedRetriesPersistence(t *testing.T) {
 	st := d.subStateLocked("feed")
 	st.pending = &pendingSubscriptionUpdate{servers: parseServers(t, linkA), reason: "manual", revision: "pending"}
 	stale := d.Config()
-	if err := d.ApplyPendingSubscription(t.Context(), "feed", stale.Revision, "pending"); !errors.Is(err, errConfigNotSaved) {
+	if err := d.ApplyPendingSubscription(t.Context(), "feed", stale.Revision, "pending"); !errors.Is(err, ErrConfigNotSaved) {
 		t.Fatalf("YAML write failure must surface after committing the update: %v", err)
 	}
 	applied := d.Config()
@@ -381,14 +381,20 @@ func TestPendingRevisionChangesWithSourceAndRestaging(t *testing.T) {
 	t.Cleanup(replacement.Close)
 
 	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
-	if err := os.Mkdir(cfgPath, 0o700); err != nil {
-		t.Fatal(err)
-	}
 	d := newMemoryDaemon(t, cfgPath, &gateRunner{})
 	t.Cleanup(d.shutdown)
 	cfg := quietConfig(t)
 	cfg.Subscriptions = []model.Subscription{{ID: "feed", Name: "Feed", URL: old.URL, Mode: model.SubscriptionAuto}}
-	d.cfg, _ = stageRefreshedConfig(cfg, "feed", parseServers(t, linkB))
+	cfg, _ = stageRefreshedConfig(cfg, "feed", parseServers(t, linkB))
+	if err := d.Apply(t.Context(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(cfgPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(cfgPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	client, inbound := net.Pipe()
 	defer client.Close()
 	meta := adapter.InboundContext{Destination: M.SocksaddrFrom(netip.MustParseAddr("198.51.100.7"), 443)}
@@ -423,7 +429,7 @@ func TestPendingRevisionChangesWithSourceAndRestaging(t *testing.T) {
 	d.subs["feed"].nextRetry = time.Now().Add(time.Hour)
 	next := d.Config()
 	next.Subscriptions[0].URL = replacement.URL
-	if err := d.Apply(t.Context(), next); !errors.Is(err, errConfigNotSaved) {
+	if err := d.Apply(t.Context(), next); !errors.Is(err, ErrConfigNotSaved) {
 		t.Fatalf("bad path should leave the new source live but unsaved: %v", err)
 	}
 	if st := d.subs["feed"]; st != nil {
