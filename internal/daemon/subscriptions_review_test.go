@@ -620,3 +620,50 @@ func TestFirstListStagedWithoutAutoUpdateDoesNotRefetch(t *testing.T) {
 		t.Fatalf("idle retry must apply the first list without refetching: %+v", st)
 	}
 }
+
+func TestUnsafeSavedSubscriptionLeavesManagementAvailable(t *testing.T) {
+	holdMemoryLimit(t)
+	cfg := quietConfig(t)
+	cfg.Subscriptions = []model.Subscription{{ID: "feed", URL: "https://feed.example/sub", Mode: model.SubscriptionAuto}}
+	cfg.Connections = []model.Connection{{
+		ID: "feed-member", Type: model.ConnSingBox, Subscription: "feed",
+		Outbound: map[string]any{
+			"type": "hysteria2", "server": "proxy.example", "server_port": 443,
+			"server_ports": []string{"20000:30000"}, "password": "fixture",
+			"tls": map[string]any{"enabled": true},
+		},
+	}}
+	path := writeSavedConfig(t, cfg)
+	stale := [3]string{"nat", "PREROUTING", netfilter.ChainTCP}
+	runner := &recoveryFirewall{
+		jumps:  map[[3]string]bool{stale: true},
+		chains: make(map[[2]string]bool),
+	}
+	d := newMemoryDaemon(t, path, runner)
+	t.Cleanup(d.shutdown)
+	d.mu.Lock()
+	blocked, err := d.startLocked(t.Context(), d.applyLocked)
+	d.mu.Unlock()
+	if err != nil || blocked == nil {
+		t.Fatalf("expected management-only startup, blocked=%t error=%v", blocked != nil, err)
+	}
+	if runner.jumps[stale] || d.Status(t.Context()).Firewall {
+		t.Fatal("unsafe saved profile left interception active")
+	}
+	draft := d.Config()
+	if draft == nil || draft.Revision == "" || len(draft.Connections) != 1 {
+		t.Fatal("management did not receive the original configuration and revision")
+	}
+	draft.Subscriptions[0].Disabled = true
+	if err := d.Apply(t.Context(), draft); err != nil {
+		t.Fatalf("could not recover by disabling the subscription: %v", err)
+	}
+	select {
+	case <-blocked:
+	default:
+		t.Fatal("successful Apply did not release management-only startup")
+	}
+	if !d.Status(t.Context()).Firewall || !d.Config().Subscriptions[0].Disabled {
+		t.Fatal("recovery did not activate the corrected configuration")
+	}
+}

@@ -1,6 +1,7 @@
 package compile
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"net"
@@ -12,6 +13,9 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/model"
 	"github.com/ordo-systems/keen-proxy/internal/subscription"
 )
+
+// ErrSubscriptionProfile identifies a rejected downloaded profile without exposing its contents.
+var ErrSubscriptionProfile = errors.New("unsupported or unsafe subscription proxy profile")
 
 // connOut collects protocol objects and runtime dependencies for all connections.
 type connOut struct {
@@ -132,7 +136,7 @@ func subscriptionMember(cn model.Connection) (obj, error) {
 	case model.ConnLink:
 		o, err := links.Parse(cn.Link)
 		if err != nil {
-			return nil, err
+			return nil, ErrSubscriptionProfile
 		}
 		switch o["type"] {
 		case "vless", "vmess", "trojan", "shadowsocks", "hysteria2", "tuic", "anytls", "socks", "trusttunnel":
@@ -145,7 +149,7 @@ func subscriptionMember(cn model.Connection) (obj, error) {
 			return o, nil
 		}
 	}
-	return nil, fmt.Errorf("unsupported subscription proxy profile")
+	return nil, ErrSubscriptionProfile
 }
 
 // wireGuard translates a validated tunnel into a sing-box userspace endpoint.

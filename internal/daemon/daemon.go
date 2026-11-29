@@ -304,10 +304,11 @@ func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context,
 	}
 	if blocked == nil {
 		if err := activate(ctx, cfg); err != nil {
-			// Unsafe topology or an oversized plan must not leave old jumps
-			// in place, but management remains available for recovery.
+			// A rejected plan must not leave old jumps in place, but
+			// management remains available for recovery.
 			if !errors.Is(err, errProtectionPreflight) &&
 				!errors.Is(err, compile.ErrIngressRuleBudget) &&
+				!errors.Is(err, compile.ErrSubscriptionProfile) &&
 				(!tproxyEnrolled || (!d.planPending && !errors.Is(err, errPolicyRouteAcquisition))) {
 				d.startupTopology = nil
 				return nil, err
@@ -441,7 +442,7 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 		// Rollback must compile from the previous snapshot, not from draft ingress
 		// or a second ARP scan.
 		d.neighbors = neighbors
-		if errors.Is(err, compile.ErrIngressRuleBudget) {
+		if errors.Is(err, compile.ErrIngressRuleBudget) || errors.Is(err, compile.ErrSubscriptionProfile) {
 			d.audit(by, "Configuration rejected", "config", "error", err.Error()+from)
 			return err
 		}

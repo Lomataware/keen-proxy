@@ -167,6 +167,8 @@ Hysteria and Hysteria2 profiles may specify up to 256 hopping ports each, counti
 
 Proxy servers imported from subscriptions must also use public addresses, including when the feed itself is served on the LAN. This restriction does not apply to standalone connections configured by the operator.
 
+If a previously saved subscription profile no longer passes these checks at startup, the panel remains available but interception is off. Disable the affected subscription and apply the configuration to restore interception without that feed.
+
 ```yaml
 subscriptions:
   - id: provider
