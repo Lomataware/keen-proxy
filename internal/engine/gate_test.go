@@ -15,8 +15,7 @@ func TestRestartGateDefersWhenTrafficAppears(t *testing.T) {
 	if _, err := core.Apply(raw("first")); err != nil {
 		t.Fatal(err)
 	}
-	// A busy gate aborts the swap after the new instance was built, keeping
-	// the old core and its flows alive.
+	// A busy gate leaves the old core running and does not start a replacement.
 	gated := WithRestartGate(context.Background(), func() bool { return false })
 	if _, err := core.ApplyCtx(gated, raw("second")); !errors.Is(err, ErrRestartDeferred) {
 		t.Fatalf("busy gate must defer the restart, got %v", err)

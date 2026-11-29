@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -30,13 +31,19 @@ func redirectConfig(port int, extra string) []byte {
 	}`, port, extra))
 }
 
-func dialOK(addr string) bool {
-	c, err := net.DialTimeout("tcp", addr, 500*time.Millisecond)
-	if err != nil {
-		return false
+// An immediate routing rejection can reset a probe during Dial. Observe socket
+// ownership here; the queued-client tests separately verify actual acceptance.
+func tcpBound(t *testing.T, addr string) bool {
+	t.Helper()
+	probe, err := net.Listen("tcp", addr)
+	if errors.Is(err, syscall.EADDRINUSE) {
+		return true
 	}
-	c.Close()
-	return true
+	if err != nil {
+		t.Fatalf("probe listener at %s: %v", addr, err)
+	}
+	probe.Close()
+	return false
 }
 
 // Parking Accept leaves the socket bound until the replacement takes over.
@@ -49,15 +56,15 @@ func TestGatedSwapKeepsTCPBoundDuringFinalCheck(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer e.Close()
-	if !dialOK(addr) {
-		t.Fatal("initial inbound is not accepting")
+	if !tcpBound(t, addr) {
+		t.Fatal("initial inbound did not bind its port")
 	}
 	checks := 0
-	var dialDuringFinalCheck bool
+	var boundDuringFinalCheck bool
 	gate := func() bool {
 		checks++
 		if checks == 2 {
-			dialDuringFinalCheck = dialOK(addr)
+			boundDuringFinalCheck = tcpBound(t, addr)
 		}
 		return true
 	}
@@ -68,11 +75,11 @@ func TestGatedSwapKeepsTCPBoundDuringFinalCheck(t *testing.T) {
 	if !restarted {
 		t.Fatal("changed configuration must restart the core")
 	}
-	if checks != 2 || !dialDuringFinalCheck {
+	if checks != 2 || !boundDuringFinalCheck {
 		t.Errorf("TCP socket must remain bound through the final idle check, got %d checks", checks)
 	}
-	if !dialOK(addr) {
-		t.Error("the replacement instance must admit traffic after the swap")
+	if !tcpBound(t, addr) {
+		t.Error("replacement inbound did not bind its port")
 	}
 }
 
@@ -188,19 +195,19 @@ func TestPostStartHookRunsBeforeAdmission(t *testing.T) {
 				}
 			}
 			hookRan := false
-			var dialDuringHook bool
+			var boundDuringHook bool
 			hook := func(func(string, string) bool) {
 				hookRan = true
-				dialDuringHook = dialOK(addr)
+				boundDuringHook = tcpBound(t, addr)
 			}
 			if _, err := e.ApplyCtx(WithPostStartHook(context.Background(), hook), redirectConfig(port, `,"dns":{"servers":[{"type":"local","tag":"d"}]}`)); err != nil {
 				t.Fatal(err)
 			}
-			if !hookRan || dialDuringHook {
-				t.Fatalf("admission must wait for the hook, ran = %v, dialed = %v", hookRan, dialDuringHook)
+			if !hookRan || boundDuringHook {
+				t.Fatalf("binding must wait for the hook, ran = %v, bound = %v", hookRan, boundDuringHook)
 			}
-			if !dialOK(addr) {
-				t.Error("admission must resume after the hook")
+			if !tcpBound(t, addr) {
+				t.Error("replacement inbound did not bind after the hook")
 			}
 		})
 	}
