@@ -6,9 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -475,27 +478,31 @@ func TestSubscriptionInUseAndDown(t *testing.T) {
 }
 
 func TestInvalidRevisionRecoveryViaTick(t *testing.T) {
+	var body atomic.Pointer[string]
+	invalid := `{"outbounds":[{"type":"shadowtls","tag":"st","server":"st.example","server_port":443,"version":3,"password":"pw"}]}`
+	body.Store(&invalid)
+	feed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(*body.Load()))
+	}))
+	t.Cleanup(feed.Close)
+
 	dir := t.TempDir()
-	d := New(Options{RuleSetDir: dir, ConfigPath: filepath.Join(dir, "config.yaml")})
-	cfg := stageConfig()
+	d := newMemoryDaemon(t, filepath.Join(dir, "config.yaml"), &gateRunner{})
+	t.Cleanup(func() { _ = d.eng.Close() })
+	cfg := quietConfig(t)
+	cfg.Subscriptions = []model.Subscription{{ID: "feed", Name: "Feed", URL: feed.URL, Mode: model.SubscriptionAuto, AutoUpdate: true, RefreshInterval: 600}}
 	cfg.DNS.Route = "connection"
 	cfg.DNS.Connection = "feed"
 	cfg.DNS.Failure = "strict"
 	cfg.DNS.Upstreams = []string{"https://dns.example/dns-query"}
 	cfg.DNS.Bootstrap = map[string]string{"dns.example": "127.0.0.1"}
-	cfg.Defaults()
 	d.cfg = cfg
 	ctx := context.Background()
 
-	// The provider first publishes a list that strict DNS forbids: the tick
-	// must discard it with backoff instead of retrying it forever.
-	st := d.subStateLocked("feed")
-	st.pending = &pendingSubscriptionUpdate{
-		servers: []subscription.Server{{Name: "st", Outbound: map[string]any{"type": "shadowtls", "server": "st.example", "server_port": 443, "version": 3, "password": "pw"}}},
-		since:   time.Now(),
-		reason:  "periodic",
-	}
+	// The first tick downloads the invalid revision: validation rejects it,
+	// and the tick discards it with backoff, keeping the last good config.
 	d.subscriptionTick(ctx)
+	st := d.subStateLocked("feed")
 	if st.pending != nil {
 		t.Fatal("invalid revision must be discarded by the tick")
 	}
@@ -506,10 +513,11 @@ func TestInvalidRevisionRecoveryViaTick(t *testing.T) {
 		t.Fatal("rejected revision replaced the live config")
 	}
 
-	// Once the backoff expires the fetch scheduler is eligible again; the
-	// valid revision the provider publishes next stages and applies normally.
+	// The provider fixes the feed; once the backoff expires, the scheduler
+	// must download and apply the valid revision on its own.
+	valid := linkA + "\n" + linkB
+	body.Store(&valid)
 	st.nextRetry = time.Now().Add(-time.Second)
-	st.pending = &pendingSubscriptionUpdate{servers: parseServers(t, linkA, linkB), since: time.Now(), reason: "periodic"}
 	d.subscriptionTick(ctx)
 	if st.pending != nil {
 		t.Fatalf("valid revision must apply after recovery: err=%q", st.err)
@@ -560,5 +568,27 @@ func TestIdleGateProtectsFlowsOnDownMembers(t *testing.T) {
 	flow.Close()
 	if d.stats.HasActive(members[0]) || d.stats.ActiveCount(nil) != 0 {
 		t.Error("closed flow still counted as active")
+	}
+}
+
+func TestIdleGateRecomputesExclusion(t *testing.T) {
+	d := New(Options{RuleSetDir: t.TempDir()})
+	// feed-a is probe-down and idle at snapshot time, so it is excluded.
+	gate := d.subscriptionIdleGate(map[string]bool{"feed-a": true})
+	if !gate() {
+		t.Fatal("idle excluded member must pass the gate")
+	}
+	// A flow admitted through the excluded member while the new core is
+	// being built must still block the swap.
+	client, inbound := net.Pipe()
+	defer client.Close()
+	meta := adapter.InboundContext{Destination: M.SocksaddrFrom(netip.MustParseAddr("198.51.100.7"), 443)}
+	flow := d.stats.RoutedConnection(context.Background(), inbound, meta, nil, tagOutbound{tag: "feed-a"})
+	if gate() {
+		t.Fatal("flow admitted during the build must block the swap")
+	}
+	flow.Close()
+	if !gate() {
+		t.Fatal("gate must pass again once the flow closes")
 	}
 }

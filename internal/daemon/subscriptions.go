@@ -270,7 +270,7 @@ func (d *Daemon) applyPendingLocked(ctx context.Context, id string) error {
 		// The count is a snapshot, not an admission barrier: flows can start
 		// while the new core is built, so the engine re-checks right before
 		// closing the old one and defers the swap if traffic appeared.
-		gate = func() bool { return d.stats.ActiveCount(exclude) == 0 }
+		gate = d.subscriptionIdleGate(exclude)
 	}
 	st.pending = nil
 	if err := d.applySubscriptionConfigLocked(ctx, next, id, p.reason, gate); err != nil {
@@ -296,6 +296,25 @@ func (d *Daemon) applyPendingLocked(ctx context.Context, id string) error {
 		return err
 	}
 	return nil
+}
+
+// subscriptionIdleGate builds the pre-swap idleness check. Excluded members
+// are re-checked inside the gate: a member idle at snapshot time may admit a
+// flow while the new instance is being built, and that flow must block the
+// swap too.
+func (d *Daemon) subscriptionIdleGate(exclude map[string]bool) func() bool {
+	return func() bool {
+		if len(exclude) == 0 {
+			return d.stats.ActiveCount(nil) == 0
+		}
+		ex := make(map[string]bool, len(exclude))
+		for m := range exclude {
+			if !d.stats.HasActive(m) {
+				ex[m] = true
+			}
+		}
+		return d.stats.ActiveCount(ex) == 0
+	}
 }
 
 // ApplyPendingSubscription applies the staged server list now, bypassing the
