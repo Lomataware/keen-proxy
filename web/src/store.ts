@@ -148,6 +148,19 @@ export const store = {
     state.devices = devices
   },
 
+  // Pull a committed configuration change (for example a background feed
+  // materialization) into the panel. A clean draft adopts the new state; a
+  // dirty draft keeps its edits and its original base revision, so a later
+  // save is still rejected as stale rather than rolling the change back.
+  async syncConfig() {
+    const cfg = normalize(await api.config())
+    const savedRev = state.saved ? (JSON.parse(state.saved) as Config).revision : undefined
+    if (cfg.revision === savedRev) return
+    const wasDirty = this.dirty.value
+    state.saved = JSON.stringify(cfg)
+    if (!wasDirty) state.config = cfg
+  },
+
   // Advance the saved baseline on success, without overwriting edits made after send.
   apply(): Promise<void> {
     if (pendingApply) return pendingApply

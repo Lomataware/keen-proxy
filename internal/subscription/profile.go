@@ -51,6 +51,10 @@ var utlsFields = []string{"enabled", "fingerprint"}
 
 var realityFields = []string{"enabled", "public_key", "short_id"}
 
+// echFields keeps inline ECH configs only. config_path makes the engine read a
+// provider-selected local file with daemon privileges, so it is never accepted.
+var echFields = []string{"enabled", "config", "query_server_name"}
+
 var multiplexFields = []string{"enabled", "protocol", "max_connections", "min_streams", "max_streams", "padding"}
 
 // transportFields lists accepted fields per transport type.
@@ -120,6 +124,11 @@ func sanitizeOutbound(o map[string]any) (map[string]any, bool) {
 					t["reality"] = r
 				} else {
 					delete(t, "reality")
+				}
+				if e, ok := sanitizeNested(t["ech"], echFields); ok && e != nil {
+					t["ech"] = e
+				} else {
+					delete(t, "ech")
 				}
 				out["tls"] = t
 			}

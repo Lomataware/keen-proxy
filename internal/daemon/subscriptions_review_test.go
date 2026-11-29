@@ -213,6 +213,103 @@ func TestRetireRemovedConnections(t *testing.T) {
 	}
 }
 
+// Startup applies through applyLocked, which does not advance the revision;
+// the startup stamp must still issue a nonzero revision so the first panel
+// draft is not unconditional and cannot roll back a background rotation.
+func TestStartupIssuesNonzeroRevision(t *testing.T) {
+	holdMemoryLimit(t)
+	cfg := quietConfig(t)
+	d := newMemoryDaemon(t, writeSavedConfig(t, cfg), &gateRunner{})
+	t.Cleanup(d.shutdown)
+	d.mu.Lock()
+	blocked, err := d.startLocked(t.Context(), d.applyLocked)
+	d.mu.Unlock()
+	if err != nil || blocked != nil {
+		t.Fatalf("startup: blocked=%t err=%v", blocked != nil, err)
+	}
+	rev := d.Config().Revision
+	if rev == 0 {
+		t.Fatal("startup configuration must carry a nonzero revision")
+	}
+	// A draft created from this GET saves; a stale revision is rejected.
+	stale := d.Config()
+	stale.Revision = rev + 99
+	if err := d.Apply(context.Background(), stale); !errors.Is(err, ErrStaleConfig) {
+		t.Fatalf("stale draft after startup must be rejected, got %v", err)
+	}
+	fresh := d.Config()
+	if err := d.Apply(context.Background(), fresh); err != nil {
+		t.Fatalf("draft from the startup GET must apply: %v", err)
+	}
+}
+
+// A credential rotation changes the fingerprint ID; the operator's disabled
+// intent must follow a unique endpoint match instead of re-enabling the server.
+func TestRotationCarriesDisabledIntent(t *testing.T) {
+	cfg := stageConfig()
+	cfg, _ = stageRefreshedConfig(cfg, "feed", parseServers(t, linkA, linkB))
+	var disabledID string
+	for i := range cfg.Connections {
+		if cfg.Connections[i].Subscription == "feed" {
+			cfg.Connections[i].Disabled = true
+			disabledID = cfg.Connections[i].ID
+			break
+		}
+	}
+	// Rotate credentials on the same endpoint: the ID changes, disabled stays.
+	rotated := "vless://99999999-8888-7777-6666-555555555555@a.example:443?security=tls#A2"
+	next, changed := stageRefreshedConfig(cfg, "feed", parseServers(t, rotated, linkB))
+	if !changed {
+		t.Fatal("rotation must change the config")
+	}
+	found := false
+	for _, cn := range next.Connections {
+		if cn.Subscription == "feed" && cn.Link == rotated {
+			found = true
+			if !cn.Disabled {
+				t.Error("disabled intent lost across credential rotation")
+			}
+			if cn.ID == disabledID {
+				t.Error("fixture did not rotate the ID")
+			}
+		}
+	}
+	if !found {
+		t.Fatal("rotated member missing")
+	}
+}
+
+// A manual selection remaps only on a unique endpoint match, and a disabled
+// replacement keeps the route blocked rather than silently flowing.
+func TestManualRemapUniqueKeepsBlocked(t *testing.T) {
+	cfg := stageConfig()
+	cfg, _ = stageRefreshedConfig(cfg, "feed", parseServers(t, linkA, linkB))
+	cfg.Subscriptions[0].Mode = model.SubscriptionManual
+	var selected string
+	for _, cn := range cfg.Connections {
+		if cn.Subscription == "feed" && cn.Link == linkA {
+			selected = cn.ID
+		}
+	}
+	cfg.Subscriptions[0].Selected = selected
+	for i := range cfg.Connections {
+		if cfg.Connections[i].ID == selected {
+			cfg.Connections[i].Disabled = true
+		}
+	}
+	rotated := "vless://99999999-8888-7777-6666-555555555555@a.example:443?security=tls#A2"
+	next, _ := stageRefreshedConfig(cfg, "feed", parseServers(t, rotated, linkB))
+	s := next.Subscriptions[0]
+	if s.Mode != model.SubscriptionManual || s.Selected == "" || s.Selected == selected {
+		t.Fatalf("manual selection not remapped uniquely: %+v", s)
+	}
+	for _, cn := range next.Connections {
+		if cn.ID == s.Selected && !cn.Disabled {
+			t.Error("remapped manual selection must stay disabled (blocked)")
+		}
+	}
+}
+
 func TestPruneClientClassFiles(t *testing.T) {
 	dir := t.TempDir()
 	d := New(Options{RuleSetDir: dir})

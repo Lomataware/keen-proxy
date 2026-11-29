@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"strings"
 	"unicode/utf8"
 
@@ -125,8 +126,17 @@ func parseJSON(text string) ([]Server, error) {
 	}
 	switch delim {
 	case '[':
-		return parseJSONEntries(dec)
+		servers, err := parseJSONEntries(dec)
+		if err != nil {
+			return nil, err
+		}
+		if err := requireJSONEOF(dec); err != nil {
+			return nil, err
+		}
+		return servers, nil
 	case '{':
+		var servers []Server
+		found := false
 		for dec.More() {
 			keyTok, err := dec.Token()
 			if err != nil {
@@ -141,13 +151,33 @@ func parseJSON(text string) ([]Server, error) {
 				if d, ok := arrTok.(json.Delim); !ok || d != '[' {
 					return nil, fmt.Errorf("subscription JSON outbounds must be an array")
 				}
-				return parseJSONEntries(dec)
+				servers, err = parseJSONEntries(dec)
+				if err != nil {
+					return nil, err
+				}
+				found = true
+				continue
 			}
 			if err := skipJSONValue(dec); err != nil {
 				return nil, fmt.Errorf("subscription JSON: %w", err)
 			}
 		}
-		return nil, fmt.Errorf("subscription JSON has no outbounds array")
+		// Validate the enclosing object too: a document truncated after the
+		// outbounds array must not pass as a complete feed.
+		closer, err := dec.Token()
+		if err != nil {
+			return nil, fmt.Errorf("subscription JSON is truncated: %w", err)
+		}
+		if d, ok := closer.(json.Delim); !ok || d != '}' {
+			return nil, fmt.Errorf("subscription JSON object is not closed")
+		}
+		if err := requireJSONEOF(dec); err != nil {
+			return nil, err
+		}
+		if !found {
+			return nil, fmt.Errorf("subscription JSON has no outbounds array")
+		}
+		return servers, nil
 	default:
 		return nil, fmt.Errorf("subscription JSON must be an outbound array or an object with outbounds")
 	}
@@ -157,8 +187,10 @@ func parseJSONEntries(dec *json.Decoder) ([]Server, error) {
 	var out []Server
 	seen := map[string]bool{}
 	scanned := 0
+	capped := false
 	for dec.More() {
-		if scanned >= maxJSONEntries {
+		if scanned >= maxJSONEntries || len(out) >= MaxServers {
+			capped = true
 			break
 		}
 		scanned++
@@ -181,14 +213,40 @@ func parseJSONEntries(dec *json.Decoder) ([]Server, error) {
 		}
 		seen[fp] = true
 		out = append(out, Server{Name: name, Outbound: clean})
-		if len(out) >= MaxServers {
-			break
+	}
+	// Consume any remaining entries past the cap, then require the closing
+	// delimiter. dec.More() reports false on EOF as well as on ']', so a
+	// response truncated after one complete outbound must fail here rather
+	// than replace the working list with a single server.
+	if capped {
+		for dec.More() {
+			if err := skipJSONValue(dec); err != nil {
+				return nil, fmt.Errorf("subscription JSON: %w", err)
+			}
 		}
+	}
+	closer, err := dec.Token()
+	if err != nil {
+		return nil, fmt.Errorf("subscription JSON is truncated: %w", err)
+	}
+	if d, ok := closer.(json.Delim); !ok || d != ']' {
+		return nil, fmt.Errorf("subscription JSON array is not closed")
 	}
 	if len(out) == 0 {
 		return nil, fmt.Errorf("subscription JSON contains no supported proxy outbounds")
 	}
 	return out, nil
+}
+
+// requireJSONEOF rejects trailing data after a complete top-level value.
+func requireJSONEOF(dec *json.Decoder) error {
+	if _, err := dec.Token(); err != io.EOF {
+		if err != nil {
+			return fmt.Errorf("subscription JSON: %w", err)
+		}
+		return fmt.Errorf("subscription JSON has trailing data")
+	}
+	return nil
 }
 
 // skipJSONValue advances past one value without materializing it.

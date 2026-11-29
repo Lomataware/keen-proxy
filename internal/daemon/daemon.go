@@ -323,6 +323,7 @@ func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context,
 		d.startupBlocked = make(chan struct{})
 		d.cfg = cfg
 		d.live.Store(cfg)
+		d.stampStartupRevisionLocked(cfg)
 		d.log.Warn("keenProxy started without interception", "err", blocked)
 		d.audit("system", "Start keenProxy without interception", "core", "warn", blocked.Error())
 		if d.opt.OnStartupBlocked != nil {
@@ -330,6 +331,7 @@ func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context,
 		}
 		return d.startupBlocked, nil
 	}
+	d.stampStartupRevisionLocked(cfg)
 	d.log.Info("keenProxy started", "mode", cfg.Intercept.Mode, "sources", d.plan.SourceCount(), "dns", d.dns.Addr())
 	d.audit("system", "Start keenProxy", "core", "ok",
 		fmt.Sprintf("interception %s, sources %d, DNS %s", cfg.Intercept.Mode, d.plan.SourceCount(), d.dns.Addr()))
@@ -343,6 +345,15 @@ func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context,
 // applied configuration, so a draft saved over a background rotation is
 // rejected instead of restoring old server credentials.
 var ErrStaleConfig = errors.New("configuration revision is stale")
+
+// stampStartupRevisionLocked issues a nonzero revision for the startup
+// configuration. Startup applies through applyLocked, which does not advance
+// the revision; without this the first panel GET would omit revision and its
+// draft would save unconditionally, able to roll back a background rotation.
+func (d *Daemon) stampStartupRevisionLocked(cfg *model.Config) {
+	d.cfgRev++
+	cfg.Revision = d.cfgRev
+}
 
 // Apply validates, applies, and persists configuration. Recovery from blocked
 // startup commits only after saving; an already-active daemon can report an

@@ -478,6 +478,15 @@ func stageRefreshedConfig(cfg *model.Config, subID string, servers []subscriptio
 	for _, cn := range kept {
 		used[cn.ID] = true
 	}
+	// Index old members by endpoint so a credential rotation (which changes
+	// the fingerprint ID) carries the operator's disabled intent across a
+	// unique match instead of silently re-enabling a disabled server.
+	oldByKey := map[string][]model.Connection{}
+	for _, cn := range old {
+		if k := connectionServerKey(cn); k != "" {
+			oldByKey[k] = append(oldByKey[k], cn)
+		}
+	}
 	var fresh []model.Connection
 	for _, s := range servers {
 		fp := s.Fingerprint()
@@ -494,6 +503,10 @@ func stageRefreshedConfig(cfg *model.Config, subID string, servers []subscriptio
 		}
 		if prev, ok := old[id]; ok {
 			cn.Disabled = prev.Disabled
+		} else if k := connectionServerKey(cn); k != "" {
+			if matches := oldByKey[k]; len(matches) == 1 {
+				cn.Disabled = matches[0].Disabled
+			}
 		}
 		if cn.Name == "" {
 			cn.Name = subscriptionServerName(s, id)
@@ -518,12 +531,21 @@ func stageRefreshedConfig(cfg *model.Config, subID string, servers []subscriptio
 			if !found {
 				if prev, ok := old[sub.Selected]; ok {
 					key := connectionServerKey(prev)
+					// Remap only on a unique endpoint match: several profiles
+					// sharing a CDN address must not transfer the selection to
+					// an arbitrary one. The matched member carries its disabled
+					// state, so a blocked manual route stays blocked.
+					var match string
+					matches := 0
 					for _, cn := range fresh {
 						if key != "" && connectionServerKey(cn) == key {
-							sub.Selected = cn.ID
-							found = true
-							break
+							match = cn.ID
+							matches++
 						}
+					}
+					if matches == 1 {
+						sub.Selected = match
+						found = true
 					}
 				}
 				if !found {

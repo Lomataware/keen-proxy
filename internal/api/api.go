@@ -330,7 +330,10 @@ func (s *Server) putConfig(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnprocessableEntity, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, s.D.Config())
+	// Return the snapshot this PUT committed (Apply stamped its revision), not
+	// a fresh Config() read: a background rotation committing between Apply and
+	// a second read would hand the panel a newer revision over older data.
+	writeJSON(w, http.StatusOK, cfg)
 }
 
 func (s *Server) devices(w http.ResponseWriter, r *http.Request) {

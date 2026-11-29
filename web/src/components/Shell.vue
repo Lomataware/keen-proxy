@@ -113,7 +113,12 @@ watch(
 let timer: ReturnType<typeof setInterval> | undefined
 onMounted(() => {
   timer = setInterval(() => {
-    if (authed.value && !bare.value) void store.refreshStatus().catch(() => {})
+    if (authed.value && !bare.value) {
+      void store.refreshStatus().catch(() => {})
+      // Adopt background configuration changes (feed materialization) so the
+      // Subscriptions table does not stay empty after a successful refresh.
+      if (!store.state.applying) void store.syncConfig().catch(() => {})
+    }
   }, 5000)
 })
 onUnmounted(() => clearInterval(timer))

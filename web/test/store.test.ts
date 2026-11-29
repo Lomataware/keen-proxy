@@ -390,6 +390,37 @@ test('polling advances the saved baseline without rebasing a dirty draft', async
   assert.equal(store.dirty.value, true)
 })
 
+test('polling syncConfig adopts a committed change into a clean draft', async (t) => {
+  const base = config()
+  base.revision = 3
+  store.setDraft(base)
+  store.state.saved = JSON.stringify(base)
+  const materialized = config()
+  materialized.revision = 4
+  materialized.connections = [{ id: 'feed-aaa', name: 'A', type: 'link', link: 'trojan://pw@a.example:443#A', subscription: 'feed' }]
+  t.mock.method(api, 'config', async () => materialized)
+  await store.syncConfig()
+  assert.equal(store.state.config!.revision, 4)
+  assert.equal(store.state.config!.connections!.length, 1)
+  assert.equal(store.dirty.value, false)
+})
+
+test('polling syncConfig keeps a dirty draft and its base revision', async (t) => {
+  const base = config()
+  base.revision = 3
+  store.setDraft(base)
+  store.state.saved = JSON.stringify(base)
+  store.state.config!.lan.interface = 'br-edited'
+  const rotated = config()
+  rotated.revision = 4
+  t.mock.method(api, 'config', async () => rotated)
+  await store.syncConfig()
+  assert.equal(store.state.config!.revision, 3)
+  assert.equal(store.state.config!.lan.interface, 'br-edited')
+  assert.equal((JSON.parse(store.state.saved) as Config).revision, 4)
+  assert.equal(store.dirty.value, true)
+})
+
 test('a successful Apply turns only the sent editor-only client into a configured row', async (t) => {
   const sentClient: Client = { name: '', mac: 'aa:bb:cc:dd:ee:01', mode: 'full' }
   const laterClient: Client = { name: '', mac: 'aa:bb:cc:dd:ee:02', mode: 'split' }

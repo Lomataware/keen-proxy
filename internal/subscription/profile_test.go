@@ -61,6 +61,53 @@ func TestParseJSONStripsUnlistedFields(t *testing.T) {
 	}
 }
 
+// ECH config_path makes the engine read a provider-selected local file; only
+// inline ECH configs may pass the sanitizer.
+func TestParseJSONStripsECHConfigPath(t *testing.T) {
+	body := `{"outbounds":[
+		{"type":"trojan","server":"a.example","server_port":443,"password":"pw",
+		 "tls":{"enabled":true,"ech":{"enabled":true,"config_path":"/opt/etc/keenproxy/token","config":["inline-pem"],"query_server_name":"a.example"}}}
+	]}`
+	servers, err := Parse([]byte(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tls, _ := servers[0].Outbound["tls"].(map[string]any)
+	ech, _ := tls["ech"].(map[string]any)
+	if ech == nil {
+		t.Fatal("inline ech lost")
+	}
+	if _, ok := ech["config_path"]; ok {
+		t.Error("ech config_path must be stripped (local file read)")
+	}
+	if ech["query_server_name"] != "a.example" {
+		t.Errorf("inline ech field lost: %v", ech)
+	}
+}
+
+// A response truncated after one complete outbound must fail, not replace the
+// working list with a single server; the enclosing document must be complete.
+func TestParseJSONRejectsTruncatedDocument(t *testing.T) {
+	one := `{"type":"trojan","server":"a.example","server_port":443,"password":"pw"}`
+	for name, body := range map[string]string{
+		"array truncated":      `{"outbounds":[` + one,
+		"array no close":       `[` + one,
+		"object truncated":     `{"outbounds":[` + one + `]`,
+		"array trailing data":  `[` + one + `] garbage`,
+		"object trailing data": `{"outbounds":[` + one + `]} x`,
+	} {
+		if _, err := Parse([]byte(body)); err == nil {
+			t.Errorf("%s accepted", name)
+		}
+	}
+	// Complete documents still parse.
+	for _, body := range []string{`[` + one + `]`, `{"outbounds":[` + one + `]}`} {
+		if _, err := Parse([]byte(body)); err != nil {
+			t.Errorf("complete document rejected: %v", err)
+		}
+	}
+}
+
 func TestParseJSONRejectsMalformedEndpoints(t *testing.T) {
 	for _, entry := range []string{
 		`{"type":"vless","server":"","server_port":443}`,
