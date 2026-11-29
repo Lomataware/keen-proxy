@@ -16,7 +16,7 @@ import (
 
 func TestKernelModuleAutoloadEnrollmentLeavesConfigUntouched(t *testing.T) {
 	ctx := t.Context()
-	path := filepath.Join(t.TempDir(), "config.yaml")
+	path := filepath.Join(savedConfigDir(t), "config.yaml")
 	writeAutoloadFixture(t, path, "saved configuration")
 	writeAutoloadFixture(t, path+".previous", "previous configuration")
 	d := newMemoryDaemon(t, path, nil)
@@ -72,7 +72,7 @@ func TestKernelModuleAutoloadEnrollmentLeavesConfigUntouched(t *testing.T) {
 func TestKernelModuleAutoloadRejectsUntrustedMarkers(t *testing.T) {
 	for _, kind := range []string{"symlink", "directory", "hardlink", "writable marker", "writable directory", "nonempty marker"} {
 		t.Run(kind, func(t *testing.T) {
-			dir := t.TempDir()
+			dir := savedConfigDir(t)
 			path := filepath.Join(dir, "config.yaml")
 			marker := path + ".autoload-guard"
 			target := filepath.Join(dir, "target")
@@ -110,7 +110,7 @@ func TestKernelModuleAutoloadRejectsUntrustedMarkers(t *testing.T) {
 }
 
 func TestAutoloadUpdateGuardIgnoresAbsentOptIn(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "config.yaml")
+	path := filepath.Join(savedConfigDir(t), "config.yaml")
 	writeAutoloadFixture(t, path+".autoload-tproxy", "")
 	if err := AutoloadUpdateGuard(t.Context(), path, nil); err != nil {
 		t.Fatal(err)

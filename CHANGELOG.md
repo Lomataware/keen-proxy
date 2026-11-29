@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Refresh short-lived DNS fallback addresses before expiry without extending their TTL, and distinguish expired addresses from answers with no cacheable IPv4 in Groups.
 - Keep TCP DNS in the DNS frontend after firewall repair, use the bound DNS port when it is allocated dynamically, and exclude IPv6 peers from IPv4 firewall rules.
 - Preserve existing TPROXY policy routes when activating TPROXY, and restore the previous firewall plan even if the Apply request is canceled.
 - Reject null, trailing JSON documents, and oversized configuration requests without replacing the current configuration.

@@ -113,13 +113,25 @@ func startMemoryDaemon(t *testing.T, path string, runner netfilter.Runner, want 
 	return d, stop
 }
 
+// savedConfigDir returns a private directory for configuration fixtures.
+// testing.TempDir follows the process umask, so a group-writable result would
+// make the autoload marker checks reject an otherwise valid fixture.
+func savedConfigDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
 func writeSavedConfig(t *testing.T, cfg *model.Config) string {
 	t.Helper()
 	raw, err := cfg.Marshal()
 	if err != nil {
 		t.Fatal(err)
 	}
-	path := filepath.Join(t.TempDir(), "config.yaml")
+	path := filepath.Join(savedConfigDir(t), "config.yaml")
 	if err := os.WriteFile(path, raw, 0o600); err != nil {
 		t.Fatal(err)
 	}

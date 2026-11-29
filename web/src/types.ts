@@ -295,7 +295,7 @@ export interface JournalPage {
 // Resolved IP address with its expiration time.
 export interface DomainAddress { ip: string; expires_at: string }
 // Cached DNS answers and the outcome of the latest resolution attempt.
-export interface DomainRecord { name: string; addresses: DomainAddress[]; checked_at: string; attempted_at: string; error?: string; source: string; limited?: boolean }
+export interface DomainRecord { name: string; addresses: DomainAddress[]; had_addresses?: boolean; checked_at: string; attempted_at: string; error?: string; source: string; limited?: boolean }
 // DNS cache, routing conflicts, and application status for live or preview data.
 export interface DomainStatus { records: DomainRecord[]; conflicts: Record<string, string[]>; limited: boolean; error?: string; written_at: string; application: string; demo?: boolean }
 

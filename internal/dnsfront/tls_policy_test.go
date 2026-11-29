@@ -40,7 +40,7 @@ func TestDoHBootstrapPreservesTLSIdentity(t *testing.T) {
 	}}
 	q := new(dns.Msg)
 	q.SetQuestion("example.com.", dns.TypeA)
-	if r := New(cfg).ResolveRaw(context.Background(), q); r.Rcode != 0 {
+	if r, _ := New(cfg).ResolveRaw(context.Background(), q); r.Rcode != 0 {
 		t.Fatal(r)
 	}
 	if target != net.JoinHostPort("127.0.0.1", port) {
@@ -48,7 +48,7 @@ func TestDoHBootstrapPreservesTLSIdentity(t *testing.T) {
 	}
 	cfg.Upstreams[0].Host = "wrong.example"
 	cfg.Bootstrap["wrong.example"] = "127.0.0.1"
-	if r := New(cfg).ResolveRaw(context.Background(), q); r.Rcode != dns.RcodeServerFailure {
+	if r, _ := New(cfg).ResolveRaw(context.Background(), q); r.Rcode != dns.RcodeServerFailure {
 		t.Fatal("wrong TLS identity accepted")
 	}
 }

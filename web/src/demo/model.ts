@@ -289,7 +289,7 @@ function routingNames(saved: Config): string[] {
 // Reserved example IPs represent every synthetic DNS answer.
 function domains(saved: Config, names = routingNames(saved)): DomainStatus {
   const now = new Date().toISOString()
-  return { demo: true, limited: false, conflicts: {}, written_at: now, application: 'synthetic', records: [...new Set(names)].map(name => ({ name, source: 'demo', checked_at: now, attempted_at: now, addresses: name.endsWith('.invalid') ? [] : [{ ip: '192.0.2.10', expires_at: new Date(Date.now() + 300000).toISOString() }], error: name.endsWith('.invalid') ? 'Synthetic NXDOMAIN' : undefined })) }
+  return { demo: true, limited: false, conflicts: {}, written_at: now, application: 'synthetic', records: [...new Set(names)].map(name => ({ name, source: 'demo', checked_at: now, attempted_at: now, had_addresses: name.endsWith('.invalid') ? undefined : true, addresses: name.endsWith('.invalid') ? [] : [{ ip: '192.0.2.10', expires_at: new Date(Date.now() + 300000).toISOString() }], error: name.endsWith('.invalid') ? 'Synthetic NXDOMAIN' : undefined })) }
 }
 
 // Summarize enabled demo databases with the credits their licenses require.

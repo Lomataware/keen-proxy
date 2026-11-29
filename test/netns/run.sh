@@ -234,16 +234,24 @@ done
 dns_routed || { cat /tmp/keenproxy.log; fail "no-SNI DNS fallback"; }
 ip netns exec client curl -fsS -m 3 -H 'Host: unrelated.test' http://198.51.100.5/ >/dev/null
 api_get 'journal/routes?limit=200' | python3 -c 'import json,sys; assert any(x["host"]=="unrelated.test" and x["outbound"]=="direct" for x in json.load(sys.stdin)["entries"])' || fail "shared IP overrode Host"
+# The live resolver renews this answer. Reject its UDP queries so the last
+# positive answer has to expire, rather than replacing it with an empty answer.
+iptables -I OUTPUT -d 198.51.100.2 -p udp --dport 53 -j REJECT
+dns_expired() {
+ api_get domains | python3 -c 'import json,sys; r=next(r for r in json.load(sys.stdin)["records"] if r["name"]=="fallback.test"); assert r.get("error") and r.get("had_addresses") and not r["addresses"]' 2>/dev/null
+}
 for i in $(seq 1 35); do
  sleep 0.2
- if api_get domains | python3 -c 'import json,sys; r=[r for r in json.load(sys.stdin)["records"] if r["name"]=="fallback.test"]; assert r and not r[0]["addresses"]' 2>/dev/null; then break; fi
+ dns_expired && break
 done
+dns_expired || fail "last positive answer did not expire after DNS became unavailable"
 expired_direct() {
  ip netns exec client curl -fsS -m 3 --http1.0 -H 'Host:' http://198.51.100.5/ >/dev/null
  api_get 'journal/routes?limit=200' | python3 -c 'import json,sys; r=[x for x in json.load(sys.stdin)["entries"] if x.get("ip")=="198.51.100.5" and x.get("host")=="198.51.100.5"]; assert r and r[0]["outbound"]=="direct"' 2>/dev/null
 }
 for i in $(seq 1 15); do expired_direct && break; sleep 0.2; done
 expired_direct || fail "expired DNS still routes"
+iptables -D OUTPUT -d 198.51.100.2 -p udp --dport 53 -j REJECT
 ok "DNS reserve: preview isolated, no-SNI via VLESS, readable Host direct, TTL expiry removed route"
 
 # --- Simulate firmware removing an interception jump; the watchdog repairs it
