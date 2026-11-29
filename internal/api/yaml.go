@@ -6,6 +6,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"strconv"
 
 	"github.com/ordo-systems/keen-proxy/internal/model"
 )
@@ -45,6 +46,30 @@ func (s *Server) yamlExport(w http.ResponseWriter, r *http.Request) {
 		// profiles, including AmneziaWG text, instead of guessing secret field names.
 		cp := c.Clone()
 		cp.LocalPresets = nil
+		aliases := make(map[string]string)
+		alias := func(kind, name string) string {
+			if name == "" {
+				return ""
+			}
+			key := kind + "\x00" + name
+			if value, exists := aliases[key]; exists {
+				return value
+			}
+			value := kind + ":" + strconv.Itoa(len(aliases)+1)
+			aliases[key] = value
+			return value
+		}
+		cp.LAN.Interface = alias("interface", cp.LAN.Interface)
+		cp.LAN.WAN = alias("interface", cp.LAN.WAN)
+		for i, name := range cp.LAN.AdditionalInterfaces {
+			cp.LAN.AdditionalInterfaces[i] = alias("interface", name)
+		}
+		// Clients.vue can store a detected kernel name as a network label.
+		// Alias every network name in the support-only export without guessing
+		// where the label came from; ordinary backups keep the original.
+		for i := range cp.Networks {
+			cp.Networks[i].Name = alias("network", cp.Networks[i].Name)
+		}
 		cp.DNS.Upstreams = []string{"REDACTED"}
 		cp.DNS.BypassSources = nil
 		for i := range cp.GeoIP.Databases {

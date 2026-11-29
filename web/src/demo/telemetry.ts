@@ -1,6 +1,7 @@
 import { firewallAudit } from './firewall.ts'
 import type { Config, GeoLookup, JournalEntry, JournalKind, JournalPage, StatPoint, StatsSnapshot } from '../types'
 import { activeExit, simulatedRoute } from '../activation.ts'
+import { isRemoteQUICCancel, lowerJournalText, matchesJournalText } from '../journal.ts'
 
 export const DEMO_TICK_MS = 3000
 export const DEMO_JOURNAL_LIMIT = 120
@@ -96,29 +97,37 @@ function routeEntry(frame: number, epoch: number, config: Config, lookupGeo: (ip
 
 function matches(entry: JournalEntry, keys: readonly (keyof JournalEntry)[], query: Query, search: string) {
   return keys.every(key => !query[key] || String(entry[key]) === String(query[key])) &&
-    Object.values(entry).some(value => typeof value === 'string' && value.toLowerCase().includes(search))
+    matchesJournalText(entry, search)
 }
 
-function journalPage(records: JournalEntry[], kind: JournalKind, query: Query): JournalPage {
+function journalPage(records: JournalEntry[], kind: JournalKind, query: Query, generation: string): JournalPage {
   const keys = fields[kind]
   const before = Number(query.before) || Infinity
   const limit = Math.min(DEMO_JOURNAL_LIMIT, Math.max(1, Math.floor(Number(query.limit) || 50)))
-  const search = String(query.q ?? '').trim().toLowerCase()
-  const found = records.filter(entry => entry.id < before && matches(entry, keys, query, search)).reverse()
+  const search = lowerJournalText(String(query.q ?? '').trim())
+  const hide = kind === 'system' && query.hide_quic_cancel === '1'
+  const found = records.filter(entry => entry.id < before && (!hide || !isRemoteQUICCancel(entry)) && matches(entry, keys, query, search)).reverse()
   const facets = Object.fromEntries(keys.map(key => [key, [...new Set(records.map(entry => String(entry[key] ?? '')).filter(Boolean))].sort()]))
-  return { entries: found.slice(0, limit).map(entry => ({ ...entry })), has_more: found.length > limit, facets }
+  return { generation, entries: found.slice(0, limit).map(entry => ({ ...entry })), has_more: found.length > limit, facets }
 }
+
+let nextDemoGeneration = 0
 
 // Share one session clock and a bounded journal between snapshots and subscriptions.
 export function createTelemetry(now: () => number, lookupGeo: (ip: string) => GeoLookup) {
   const started = now()
+  const generation = `demo-${++nextDemoGeneration}`
   const epoch = started - (HISTORY - 1) * DEMO_TICK_MS
   let frame = HISTORY - 1 - SEED_ROUTES
   const time = new Date(started).toISOString()
   const records: Record<JournalKind, JournalEntry[]> = {
     routes: [],
     audit: [{ id: 1, time: new Date(started - 5 * 60000).toISOString(), actor: 'system', action: 'Demo session started', target: 'demo', result: 'info' }, ...firewallAudit(started)],
-    system: [{ id: 1, time, level: 'INFO', source: 'demo', message: 'Browser demo: no router or network operations' }],
+    system: [
+      { id: 1, time, level: 'INFO', source: 'demo', message: 'Browser demo: no router or network operations' },
+      { id: 2, time, level: 'ERROR', source: 'sing-box', message: 'connection: connection upload closed: stream 276 canceled by remote with error code 0' },
+      { id: 3, time, level: 'ERROR', source: 'sing-box', message: 'connection: connection upload closed: i/o timeout' },
+    ],
   }
 
   function sync(config: Config) {
@@ -140,6 +149,6 @@ export function createTelemetry(now: () => number, lookupGeo: (ip: string) => Ge
   return {
     started: time, sync, applied,
     stats: (config: Config, series: boolean) => snapshot(config, frame, epoch, series),
-    journal: (kind: JournalKind, query: Query) => journalPage(records[kind], kind, query),
+    journal: (kind: JournalKind, query: Query) => journalPage(records[kind], kind, query, `${generation}-${kind}`),
   }
 }

@@ -91,7 +91,7 @@ func TestEncryptedDNSThroughEngineOutbound(t *testing.T) {
 	defer resolver.CloseIdle()
 	q := new(dns.Msg)
 	q.SetQuestion("example.com.", dns.TypeA)
-	if r := resolver.ResolveRaw(context.Background(), q); r.Rcode != 0 || connects.Load() != 1 {
+	if r, _ := resolver.ResolveRaw(context.Background(), q); r.Rcode != 0 || connects.Load() != 1 {
 		t.Fatal(r, connects.Load())
 	}
 	// With the same bootstrap destination reachable directly, a dead proxy still
@@ -100,7 +100,7 @@ func TestEncryptedDNSThroughEngineOutbound(t *testing.T) {
 	resolver.CloseIdle()
 	resolver = dnsfront.New(c)
 	defer resolver.CloseIdle()
-	if r := resolver.ResolveRaw(context.Background(), q); r.Rcode != dns.RcodeServerFailure {
+	if r, _ := resolver.ResolveRaw(context.Background(), q); r.Rcode != dns.RcodeServerFailure {
 		t.Fatal("strict bypassed dead outbound")
 	}
 	// Disabling the configured profile leaves strict DNS blocked even though the
@@ -127,7 +127,7 @@ func TestEncryptedDNSThroughEngineOutbound(t *testing.T) {
 	c.TLSRoots.AddCert(upstream.Certificate())
 	resolver = dnsfront.New(c)
 	defer resolver.CloseIdle()
-	if r := resolver.ResolveRaw(context.Background(), q); r.Rcode != dns.RcodeServerFailure || connects.Load() != 1 {
+	if r, _ := resolver.ResolveRaw(context.Background(), q); r.Rcode != dns.RcodeServerFailure || connects.Load() != 1 {
 		t.Fatal("strict bypassed disabled outbound", r, connects.Load())
 	}
 }

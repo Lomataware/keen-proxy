@@ -4,6 +4,7 @@ import { computed, h, onUnmounted, reactive, ref, watch, type ComputedRef } from
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import {
+  NAlert,
   NCheckbox,
   NButton,
   NDataTable,
@@ -31,9 +32,10 @@ import {
   Shield,
 } from '@lucide/vue'
 import { api } from '../api'
-import { clientIP, groupRoutes, type RouteGroup } from '../journal'
+import { clientIP, groupRoutes, lowerJournalText, matchesJournalText, type RouteGroup } from '../journal'
 import { firewallJournalEntry } from '../firewallJournal'
 import { store, targetLabel } from '../store'
+import { useJournalHistory } from '../useJournalHistory'
 import type { JournalEntry, JournalKind } from '../types'
 
 const route = useRoute()
@@ -57,12 +59,20 @@ watch(kind, (k) => router.replace({ query: { tab: k } }))
 const search = ref('')
 const limit = ref(50)
 const filters = reactive<Record<string, string>>({})
-const entries = ref<JournalEntry[]>([])
-const facets = ref<Record<string, string[]>>({})
-const hasMore = ref(false)
-const loading = ref(false)
+const { entries, facets, hasMore, needsRefresh, reloadRequired, loading, missed, unreadOverflow, hideQUICCancel, setHideQUICCancel, load, receive, invalidate, reconnect, resume, switchJournal } = useJournalHistory(
+  limit,
+  () => kind.value,
+  (before, hide_quic_cancel) => api.journal(kind.value, {
+    q: search.value.trim(),
+    limit: limit.value,
+    before,
+    ...filters,
+    hide_quic_cancel,
+  }),
+  error => message.error(error.message),
+)
 const live = ref(true)
-const missed = ref(0) // New entries received while paused.
+const reloadBlocked = computed(() => store.dirty.value || store.state.applying)
 const fresh = ref(new Set<number>())
 const expanded = ref<number[]>([])
 const full = ref(false)
@@ -107,7 +117,7 @@ function firewallView(entry: JournalEntry) {
 // Resolve device names from configured clients and discovered addresses.
 const deviceNames = computed(() => {
   const m = new Map<string, string>()
-  for (const d of store.state.devices) if (d.client) m.set(d.ip, d.client)
+  for (const d of store.state.devices) if (d.client && d.ip) m.set(d.ip, d.client)
   for (const c of store.state.config?.clients ?? [])
     if (c.ip) m.set(c.ip, c.name)
   return m
@@ -132,29 +142,7 @@ function dateTime(iso: string) {
   return new Date(iso).toLocaleString(locale.value)
 }
 
-let loadSequence = 0
-// Ignore older page responses after filters change or the component unmounts.
-async function load(more = false) {
-  const seq = ++loadSequence
-  loading.value = true
-  try {
-    const page = await api.journal(kind.value, {
-      q: search.value.trim(),
-      limit: limit.value,
-      before: more ? entries.value.at(-1)?.id : undefined,
-      ...filters,
-    })
-    if (seq !== loadSequence) return
-    entries.value = more ? [...entries.value, ...page.entries] : page.entries
-    hasMore.value = page.has_more
-    facets.value = page.facets
-    missed.value = 0
-  } catch (e) {
-    if (seq === loadSequence) message.error((e as Error).message)
-  } finally {
-    if (seq === loadSequence) loading.value = false
-  }
-}
+const liveSearch = computed(() => lowerJournalText(search.value.trim()))
 
 // Apply the current server-style filters to incoming stream entries.
 function matches(e: JournalEntry) {
@@ -166,43 +154,49 @@ function matches(e: JournalEntry) {
         : (e as unknown as Record<string, unknown>)[k]
     if (got !== v) return false
   }
-  const q = search.value.trim().toLowerCase()
-  if (!q) return true
-  return Object.values(e).some(
-    (v) => typeof v === 'string' && v.toLowerCase().includes(q),
-  )
+  return matchesJournalText(e, liveSearch.value)
 }
 
 let source: ReturnType<typeof api.journalStream> | null = null
 // Replace the stream for the selected journal; unmount closes the active connection.
 function connect() {
   source?.close()
-  source = api.journalStream(kind.value)
-  source.onmessage = (ev) => {
-    const e = JSON.parse(ev.data) as JournalEntry
-    if (!matches(e)) return
-    // Repeated messages reuse their ID with an updated count.
-    const i = entries.value.findIndex((x) => x.id === e.id)
-    if (i >= 0) {
-      entries.value[i] = e
-      return
-    }
-    if (!live.value) {
-      missed.value++
-      return
-    }
-    entries.value = [e, ...entries.value].slice(
-      0,
-      Math.max(limit.value, entries.value.length),
-    )
+  if (reloadRequired.value) return
+  const stream = api.journalStream(kind.value)
+  source = stream
+  let firstOpen = true
+  stream.onopen = () => {
+    if (source !== stream) return
+    // A new tab needs its own snapshot even if live updates are paused.
+    void reconnect(firstOpen || live.value)
+    firstOpen = false
+  }
+  stream.onmessage = (ev) => {
+    if (source !== stream) return
+    const e = JSON.parse(ev.data) as JournalEntry & { generation?: unknown }
+    // EventSource can inherit lastEventId from a previous connection.
+    const generation = typeof e.generation === 'string' ? e.generation : ''
+    if (!receive(e, live.value, generation, matches)) return
     fresh.value.add(e.id)
     setTimeout(() => fresh.value.delete(e.id), 1500)
   }
 }
+watch(reloadRequired, (required) => {
+  if (!required) return
+  source?.close()
+  source = null
+})
+
+function reloadPanel() {
+  if (reloadBlocked.value) return
+  window.location.reload()
+}
+
 onUnmounted(() => {
   source?.close()
+  source = null
   clearTimeout(timer)
-  loadSequence++
+  invalidate()
 })
 
 watch(
@@ -210,7 +204,7 @@ watch(
   () => {
     for (const k of Object.keys(filters)) delete filters[k]
     expanded.value = []
-    load()
+    void switchJournal()
     connect()
   },
   { immediate: true },
@@ -221,10 +215,9 @@ watch(search, () => {
   timer = window.setTimeout(() => load(), 300)
 })
 watch(limit, () => load())
-
 function toggleLive() {
   live.value = !live.value
-  if (live.value && missed.value) load()
+  if (live.value) void resume()
 }
 
 function onFilters(state: DataTableFilterState) {
@@ -568,7 +561,7 @@ const emptyText = computed(() =>
 </script>
 
 <template>
-  <div :class="{ fullscreen: full }">
+  <div :class="{ fullscreen: full && !reloadRequired }">
     <div class="page-head">
       <div>
         <h1><FileText :size="22" /> {{ t('nav.journal') }}</h1>
@@ -576,111 +569,121 @@ const emptyText = computed(() =>
       </div>
     </div>
 
-    <NTabs v-model:value="kind" type="line" style="margin-bottom: 12px">
-      <NTab v-for="tb in tabs" :key="tb.value" :name="tb.value">
-        <span class="tab"
-          ><component :is="tb.icon" :size="15" /> {{ t(tb.label) }}</span
-        >
-      </NTab>
-    </NTabs>
-
-    <div class="toolbar">
-      <NInput
-        v-model:value="search"
-        :placeholder="t('journal.search')"
-        clearable
-        class="search"
-      >
-        <template #prefix><Search :size="16" /></template>
-      </NInput>
-      <NSelect
-        v-model:value="limit"
-        :options="
-          [50, 100, 200].map((n) => ({
-            label: t('journal.rows', { n }),
-            value: n,
-          }))
-        "
-        style="width: 120px"
-      />
-      <NTooltip>
-        <template #trigger>
-          <NButton
-            :type="live ? 'default' : 'warning'"
-            :aria-label="live ? t('journal.pause') : t('journal.resume')"
-            @click="toggleLive"
+    <NAlert v-if="reloadRequired" type="warning" :title="t('journal.panelReloadRequired')">
+      <p>{{ t('journal.panelVersionMismatch') }}</p>
+      <p v-if="reloadBlocked">{{ t('journal.reloadBlocked') }}</p>
+      <NButton :disabled="reloadBlocked" @click="reloadPanel">{{ t('journal.reloadPanel') }}</NButton>
+    </NAlert>
+    <template v-else>
+      <NTabs v-model:value="kind" type="line" style="margin-bottom: 12px">
+        <NTab v-for="tb in tabs" :key="tb.value" :name="tb.value">
+          <span class="tab"
+            ><component :is="tb.icon" :size="15" /> {{ t(tb.label) }}</span
           >
-            <template #icon
-              ><Pause v-if="live" :size="16" /><Play v-else :size="16"
-            /></template>
-            {{
-              live
-                ? t('journal.pause')
-                : missed
-                  ? t('journal.newN', { n: missed })
-                  : t('journal.resume')
-            }}
-          </NButton>
-        </template>
-        {{ live ? t('journal.pauseHint') : t('journal.resumeHint') }}
-      </NTooltip>
-      <NDropdown :options="exportOptions" trigger="click" @select="download">
-        <NButton
-          :title="t('journal.downloadHint')"
-          :aria-label="t('journal.download')"
-        >
-          <template #icon><Download :size="16" /></template>
-        </NButton>
-      </NDropdown>
-      <NButton
-        :title="full ? t('clients.collapse') : t('journal.fullscreen')"
-        :aria-label="full ? t('clients.collapse') : t('journal.fullscreen')"
-        @click="full = !full"
-      >
-        <template #icon
-          ><Minimize2 v-if="full" :size="16" /><Maximize2 v-else :size="16"
-        /></template>
-      </NButton>
-    </div>
-    <div v-if="kind === 'routes'" class="grouping">
-      <NCheckbox v-model:checked="grouped">{{ t('ui.grouped') }}</NCheckbox
-      ><span class="muted">{{ t('ui.groupHint') }}</span>
-    </div>
-    <p class="live muted">
-      <i class="dot" :class="{ on: live }" />
-      {{ live ? t('common.realtime') : t('journal.paused') }}
-      <template v-if="kind === 'routes'">
-        · {{ t('journal.routesNote') }}</template
-      >
-      <template v-else-if="kind === 'system'">
-        · {{ t('journal.systemNote') }}</template
-      >
-    </p>
+        </NTab>
+      </NTabs>
 
-    <NDataTable
-      v-model:expanded-row-keys="expanded"
-      :columns="columns"
-      :data="displayed"
-      :row-key="(e: JournalEntry) => e.id"
-      :row-class-name="(e: JournalEntry) => (fresh.has(e.id) ? 'fresh' : '')"
-      :loading="loading"
-      :bordered="false"
-      remote
-      :scroll-x="kind === 'routes' ? (grouped ? 1480 : 1360) : 820"
-      size="small"
-      class="table"
-      @update:filters="onFilters"
-    >
-      <template #empty
-        ><span class="muted">{{ emptyText }}</span></template
+      <div class="toolbar">
+        <NInput
+          v-model:value="search"
+          :placeholder="t('journal.search')"
+          clearable
+          class="search"
+        >
+          <template #prefix><Search :size="16" /></template>
+        </NInput>
+        <NSelect
+          v-model:value="limit"
+          :options="
+            [50, 100, 200].map((n) => ({
+              label: t('journal.rows', { n }),
+              value: n,
+            }))
+          "
+          style="width: 120px"
+        />
+        <NTooltip>
+          <template #trigger>
+            <NButton
+              :type="live ? 'default' : 'warning'"
+              :aria-label="live ? t('journal.pause') : t('journal.resume')"
+              @click="toggleLive"
+            >
+              <template #icon
+                ><Pause v-if="live" :size="16" /><Play v-else :size="16"
+              /></template>
+              {{
+                live
+                  ? t('journal.pause')
+                  : missed
+                    ? t('journal.newN', { n: unreadOverflow ? `≥${missed}` : missed })
+                    : t('journal.resume')
+              }}
+            </NButton>
+          </template>
+          {{ live ? t('journal.pauseHint') : t('journal.resumeHint') }}
+        </NTooltip>
+        <NDropdown :options="exportOptions" trigger="click" @select="download">
+          <NButton
+            :title="t('journal.downloadHint')"
+            :aria-label="t('journal.download')"
+          >
+            <template #icon><Download :size="16" /></template>
+          </NButton>
+        </NDropdown>
+        <NButton
+          :title="full ? t('clients.collapse') : t('journal.fullscreen')"
+          :aria-label="full ? t('clients.collapse') : t('journal.fullscreen')"
+          @click="full = !full"
+        >
+          <template #icon
+            ><Minimize2 v-if="full" :size="16" /><Maximize2 v-else :size="16"
+          /></template>
+        </NButton>
+      </div>
+      <div v-if="kind === 'routes'" class="grouping">
+        <NCheckbox v-model:checked="grouped">{{ t('ui.grouped') }}</NCheckbox
+        ><span class="muted">{{ t('ui.groupHint') }}</span>
+      </div>
+      <div v-else-if="kind === 'system'" class="grouping">
+        <NCheckbox :checked="hideQUICCancel" @update:checked="setHideQUICCancel">{{ t('ui.hideQUICCancel') }}</NCheckbox>
+      </div>
+      <p class="live muted">
+        <i class="dot" :class="{ on: live }" />
+        {{ live ? t('common.realtime') : t('journal.paused') }}
+        <template v-if="kind === 'routes'">
+          · {{ t('journal.routesNote') }}</template
+        >
+        <template v-else-if="kind === 'system'">
+          · {{ t('journal.systemNote') }}</template
+        >
+      </p>
+
+      <NDataTable
+        v-model:expanded-row-keys="expanded"
+        :columns="columns"
+        :data="displayed"
+        :row-key="(e: JournalEntry) => e.id"
+        :row-class-name="(e: JournalEntry) => (fresh.has(e.id) ? 'fresh' : '')"
+        :loading="loading"
+        :bordered="false"
+        remote
+        :scroll-x="kind === 'routes' ? (grouped ? 1480 : 1360) : 820"
+        size="small"
+        class="table"
+        @update:filters="onFilters"
       >
-    </NDataTable>
-    <div v-if="hasMore" class="more">
-      <NButton :loading="loading" @click="load(true)">{{
-        t('journal.more')
-      }}</NButton>
-    </div>
-    <p class="muted note">{{ t('journal.storage') }}</p>
+        <template #empty
+          ><span class="muted">{{ emptyText }}</span></template
+        >
+      </NDataTable>
+      <div v-if="needsRefresh || hasMore" class="more">
+        <NButton :loading="loading" @click="load(!needsRefresh)">{{
+          t(needsRefresh ? 'journal.reloadLatest' : 'journal.more')
+        }}</NButton>
+      </div>
+      <p class="muted note">{{ t('journal.storage') }}</p>
+    </template>
   </div>
 </template>
 

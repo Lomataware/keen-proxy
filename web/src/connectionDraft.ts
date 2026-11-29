@@ -88,12 +88,19 @@ function socksProfile(f: ManualFields): Profile {
   }
   return out
 }
+// wg-quick treats a bare address as a host route; explicit prefixes stay untouched.
+function hostPrefix(address: string): string {
+  if (ipv4(address)) return `${address}/32`
+  if (ipv6(address)) return `${address}/128`
+  return address
+}
 function manualWG(f: ManualFields): WireGuard {
   const wg: WireGuard = {
     private_key: required(f, 'privateKey').trim(),
     address: required(f, 'address')
       .split(/[,\s]+/)
-      .filter(Boolean),
+      .filter(Boolean)
+      .map(hostPrefix),
     peer: {
       public_key: required(f, 'peerKey').trim(),
       endpoint: required(f, 'endpoint').trim(),
@@ -142,10 +149,15 @@ const wgFields: Record<string, Record<string, WGSetter>> = {
       wg.private_key = value
     },
     address: (wg, value) => {
-      for (const address of commaList(value)) wg.address.push(address)
+      for (const address of commaList(value)) wg.address.push(hostPrefix(address))
     },
     mtu: (wg, value) => {
       wg.mtu = unsigned(value, 'MTU')
+    },
+    // Validate the client port, but leave socket allocation to the embedded engine.
+    listenport: (_, value) => {
+      if (unsigned(value, 'Invalid WireGuard ListenPort') > 65535)
+        throw new Error('Invalid WireGuard ListenPort')
     },
   },
   peer: {
@@ -230,7 +242,7 @@ function wgAssignment(wg: WireGuard, section: string, line: string): void {
   if (!assign) throw new Error('Unsupported WireGuard setting: ' + key)
   assign(wg, value)
 }
-// Reject unsupported sections, fields, and multiple peers. DNS metadata is checked and discarded.
+// Reject unsupported sections, fields, and multiple peers. DNS and ListenPort are not applied.
 function parseWG(text: string): WireGuard {
   const wg: WireGuard = {
     private_key: '',

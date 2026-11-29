@@ -151,7 +151,7 @@ func (d *Daemon) CheckDNS(ctx context.Context, cfg *model.Config) (DNSCheck, err
 	q := new(dns.Msg)
 	q.SetQuestion("example.com.", dns.TypeA)
 	start := time.Now()
-	r := s.ResolveRaw(ctx, q)
+	r, _ := s.ResolveRaw(ctx, q)
 	check := DNSCheck{RCode: r.Rcode, Latency: time.Since(start).Milliseconds(), Route: route}
 	if r.Rcode != dns.RcodeSuccess {
 		check.Error = dns.RcodeToString[r.Rcode]

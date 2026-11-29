@@ -146,7 +146,7 @@ export interface Config {
  schema_version?: number
  filters?: {sources: FilterSource[]; exceptions:string[]}
   api: { listen: string; token_file: string; no_token_from?: string[] }
-  lan: { interface: string; wan: string }
+  lan: { interface: string; wan: string; additional_interfaces?: string[] }
   dns: DNSConfig
   intercept: { mode: InterceptMode; tcp_port: number; udp_port: number; fwmark: number; route_table: number }
   geoip: GeoIPConfig
@@ -229,11 +229,19 @@ export interface Status {
 // Discovered LAN device and its resolved client/routing identity.
 export interface Device {
   mac: string
+  // Discovered address; empty for a binding_unresolved MAC.
   ip: string
   client?: string
   mode?: Mode
   hostname?: string
   hostname_source?: 'dhcp' | 'dns'
+  // Different MACs were observed at this address in multi-LAN mode, so the
+  // compiler ignores a positive learned-MAC policy here.
+  address_conflict?: boolean
+  // This MAC was observed at more than one IPv4 address in multi-LAN mode.
+  // The row has no single address; the compiler ignores a positive learned-MAC
+  // policy, while a static IP or Off policy stays active.
+  binding_unresolved?: boolean
 }
 
 // Kernel device with an optional firmware description. Up is administrative state, not reachability.
@@ -241,6 +249,9 @@ export interface RouterInterface {
   name: string
   label?: string
   up: boolean
+  kind?: string
+  role?: 'lan' | 'wan' | 'vpn-candidate' | 'vpn-server'
+  ipv4_subnets?: string[]
 }
 
 // Display metadata returned by the server-side connection-link parser.
@@ -345,6 +356,7 @@ export interface JournalEntry {
 
 // Server-filtered entries with pagination state and column-filter choices.
 export interface JournalPage {
+  generation: string
   entries: JournalEntry[]
   has_more: boolean
   facets: Record<string, string[]>
@@ -353,7 +365,7 @@ export interface JournalPage {
 // Resolved IP address with its expiration time.
 export interface DomainAddress { ip: string; expires_at: string }
 // Cached DNS answers and the outcome of the latest resolution attempt.
-export interface DomainRecord { name: string; addresses: DomainAddress[]; checked_at: string; attempted_at: string; error?: string; source: string; limited?: boolean }
+export interface DomainRecord { name: string; addresses: DomainAddress[]; had_addresses?: boolean; checked_at: string; attempted_at: string; error?: string; source: string; limited?: boolean }
 // DNS cache, routing conflicts, and application status for live or preview data.
 export interface DomainStatus { records: DomainRecord[]; conflicts: Record<string, string[]>; limited: boolean; error?: string; written_at: string; application: string; demo?: boolean }
 

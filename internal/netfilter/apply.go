@@ -92,6 +92,9 @@ func (f *Firewall) Detach(ctx context.Context, p Plan) error {
 	for i := len(jumps) - 1; i >= 0; i-- {
 		j := jumps[i]
 		for {
+			if err := ctx.Err(); err != nil {
+				return errors.Join(append(errs, err)...)
+			}
 			err := f.Run.Run(ctx, "", f.IPTables, "-w", "-t", j.Table, "-D", j.From, "-j", j.To)
 			if err == nil {
 				continue // Remove duplicate jumps as well.
@@ -119,7 +122,9 @@ func jumpAbsent(err error, j Jump) bool {
 // Remove detaches jumps before flushing and deleting owned chains so client
 // DNS immediately returns to the router resolver (fail-open).
 func (f *Firewall) Remove(ctx context.Context, p Plan) error {
-	_ = f.Detach(ctx, p)
+	if err := f.Detach(ctx, p); err != nil {
+		return err
+	}
 	var errs []error
 	jumps := p.Jumps()
 	seen := map[string]bool{}
@@ -129,8 +134,11 @@ func (f *Firewall) Remove(ctx context.Context, p Plan) error {
 			continue
 		}
 		seen[key] = true
-		_ = f.Run.Run(ctx, "", f.IPTables, "-w", "-t", j.Table, "-F", j.To)
-		if err := f.Run.Run(ctx, "", f.IPTables, "-w", "-t", j.Table, "-X", j.To); err != nil {
+		if err := f.Run.Run(ctx, "", f.IPTables, "-w", "-t", j.Table, "-F", j.To); err != nil && !jumpAbsent(err, j) {
+			errs = append(errs, err)
+			continue
+		}
+		if err := f.Run.Run(ctx, "", f.IPTables, "-w", "-t", j.Table, "-X", j.To); err != nil && !jumpAbsent(err, j) {
 			errs = append(errs, err)
 		}
 	}

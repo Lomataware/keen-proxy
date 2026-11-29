@@ -6,10 +6,20 @@ import (
 )
 
 func TestDNSGuard(t *testing.T) {
-	p := Plan{LAN: "br0", BlockEncryptedDNS: true}
+	p := Plan{Interfaces: []string{"br0", "wg-home"}, BlockEncryptedDNS: true}
 	raw := p.Render()
-	if !strings.Contains(raw, "--dport 853") || !strings.Contains(raw, "-i br0") {
-		t.Fatal(raw)
+	if got := strings.Count(raw, "-A "+ChainDNSGuard+" "); got != 8 {
+		t.Fatalf("got %d encrypted DNS guard rules, want 8:\n%s", got, raw)
+	}
+	for _, iface := range p.Interfaces {
+		for _, proto := range []string{"tcp", "udp"} {
+			prefix := "-A " + ChainDNSGuard + " -i " + iface + " -p " + proto
+			for _, match := range []string{"--dport 853", "-m conntrack --ctdir ORIGINAL --ctorigdstport 853"} {
+				if !strings.Contains(raw, prefix+" "+match+" -j REJECT\n") {
+					t.Errorf("missing %s %s rule:\n%s", prefix, match, raw)
+				}
+			}
+		}
 	}
 	p.BlockEncryptedDNS = false
 	if strings.Contains(p.Render(), "--dport 853") {

@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { clientIP, groupRoutes } from '../src/journal.ts'
+import { appendJournalPage, clientIP, groupRoutes, lowerJournalText, matchesJournalText } from '../src/journal.ts'
 import type { JournalEntry } from '../src/types.ts'
 const entry = (
   id: number,
@@ -15,6 +15,31 @@ const entry = (
   outbound: 'one',
   rule: 'Steam',
   ...extra,
+})
+
+test('journal text search includes log content but excludes time and network metadata', () => {
+  const row = entry(1, { message: 'Proxy ready', source: 'sing-box' })
+  assert.equal(matchesJournalText(row, 'proxy ready'), true)
+  assert.equal(matchesJournalText(row, '2026-11-06'), false)
+  assert.equal(matchesJournalText(row, 'tcp'), false)
+})
+
+test('journal search uses Go simple lowercase in both messages and queries', () => {
+  for (const [message, query, found] of [
+    ['\u0130stanbul', 'istanbul', true],
+    ['istanbul', '\u0130STANBUL', true],
+    ['\u039F\u03A3', '\u03BF\u03C3', true],
+    ['i\u0307stanbul', 'istanbul', false],
+  ] as const) {
+    assert.equal(matchesJournalText(entry(1, { message }), lowerJournalText(query)), found)
+  }
+})
+
+test('older journal pages preserve live rows and do not overwrite their repeat counts', () => {
+  const live = [entry(1), entry(2, { count: 2 }), entry(6), entry(5), entry(4), entry(3)]
+  const merged = appendJournalPage(live, [entry(2), entry(1)])
+  assert.deepEqual(merged.map(e => e.id), [6, 5, 4, 3, 2, 1])
+  assert.equal(merged.at(-2)?.count, 2)
 })
 test('same route in fixed window merges ephemeral ports without mutating input', () => {
   const a = entry(1),

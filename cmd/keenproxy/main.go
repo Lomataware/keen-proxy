@@ -258,12 +258,7 @@ func serveAPI(ctx context.Context, cfg *model.Config, d api.Daemon, updates *upd
 
 // printDryRun renders derived settings without enabling interception; output may contain secrets.
 func printDryRun(configPath, arpPath, ruleSetDir string) error {
-	cfg, err := model.Load(configPath)
-	if err != nil {
-		return err
-	}
-	neighbors, _ := devices.ReadARP(arpPath, cfg.LAN.Interface)
-	out, err := compile.Compile(compile.Input{Config: cfg, Neighbors: neighbors, RuleSetDir: ruleSetDir})
+	out, err := dryRunOutput(configPath, arpPath, ruleSetDir, netfilter.ReadTopology)
 	if err != nil {
 		return err
 	}
@@ -284,4 +279,26 @@ func printDryRun(configPath, arpPath, ruleSetDir string) error {
 		fmt.Printf("iptables -t %s -I %s 1 -j %s\n", j.Table, j.From, j.To)
 	}
 	return nil
+}
+
+// dryRunOutput resolves the same runtime inputs as the daemon. A protected
+// destination read failure aborts so dry-run never prints a plan that differs
+// from the one the daemon would install.
+func dryRunOutput(configPath, arpPath, ruleSetDir string, readTopology func(model.LAN) (netfilter.Topology, error)) (compile.Output, error) {
+	cfg, err := model.Load(configPath)
+	if err != nil {
+		return compile.Output{}, err
+	}
+	topology, err := readTopology(cfg.LAN)
+	if err != nil {
+		return compile.Output{}, fmt.Errorf("read protected IPv4 destinations: %w", err)
+	}
+	if topology.Ingress.Interfaces == nil {
+		topology.Ingress.Interfaces = cfg.LAN.IngressInterfaces()
+	}
+	neighbors, _ := devices.ReadARP(arpPath, topology.Ingress.Interfaces, len(cfg.LAN.AdditionalInterfaces) != 0)
+	return compile.Compile(compile.Input{
+		Config: cfg, Neighbors: neighbors, RuleSetDir: ruleSetDir,
+		ProtectedPrefixes: topology.ProtectedPrefixes, IngressInterfaces: topology.Ingress.Interfaces,
+	})
 }

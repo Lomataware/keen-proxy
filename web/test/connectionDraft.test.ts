@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import {
   manualConnection,
   importConnections,
+  classifyConnectionImport,
   canFallback,
   connectionChain,
   copyConnection,
@@ -230,6 +231,41 @@ test('ordinary WireGuard accepts DNS metadata and omits it from the tunnel', () 
     assert.equal(raw.includes(token), false, token)
 })
 
+test('WireGuard .conf import defaults bare host prefixes and does not pin the client port', () => {
+  const iface = '[Interface]\nPrivateKey=a\nAddress=10.1.0.2, 2001:db8::2, 10.2.0.3/24, 2001:db8:1::2/64\n'
+  const peer = '\n[Peer]\nPublicKey=b\nPresharedKey=c\nEndpoint=vpn.example.test:51820\nAllowedIPs=0.0.0.0/0'
+  for (const port of ['0', '51821', '65535']) {
+    const [profile] = importConnections(iface + 'ListenPort=' + port + '\nDNS=1.1.1.1' + peer, 'profile.conf')
+    assert.deepEqual(profile?.wireguard, {
+      private_key: 'a',
+      address: ['10.1.0.2/32', '2001:db8::2/128', '10.2.0.3/24', '2001:db8:1::2/64'],
+      peer: { endpoint: 'vpn.example.test:51820', public_key: 'b', preshared_key: 'c', allowed_ips: ['0.0.0.0/0'] },
+    })
+  }
+  for (const port of ['', '-1', '1.5', '65536']) {
+    assert.throws(() => importConnections(iface + 'ListenPort=' + port + peer, 'profile.conf'), {
+      message: 'Invalid WireGuard ListenPort',
+    })
+  }
+  assert.throws(() => importConnections(iface + peer + '\nListenPort=51821', 'profile.conf'), {
+    message: 'Unsupported WireGuard setting: listenport',
+  })
+})
+
+test('the file wizard recognizes a Windows WireGuard export with a bare address and ListenPort', () => {
+  const file = [
+    '\uFEFF[Interface]', 'PrivateKey=a', 'Address=192.0.2.10', 'ListenPort=51821',
+    '[Peer]', 'PublicKey=b', 'Endpoint=vpn.example.test:51820',
+  ].join('\r\n')
+  const result = classifyConnectionImport(file, 'client.CONF', 'wireguard')
+  assert.equal(result.kind, 'profiles')
+  assert.equal(result.profiles.length, 1)
+  const [profile] = result.profiles
+  assert.equal(profile?.type, 'wireguard')
+  assert.deepEqual(profile?.wireguard?.address, ['192.0.2.10/32'])
+  assert.equal(profile?.wireguard?.peer.endpoint, 'vpn.example.test:51820')
+})
+
 test('ordinary WireGuard rejects invalid DNS metadata, hooks and extra peers', () => {
   const iface = '[Interface]\nPrivateKey=a\nAddress=10.1.0.2/32\n'
   const peer = '[Peer]\nPublicKey=b\nEndpoint=vpn.example.test:51820'
@@ -407,6 +443,22 @@ test('WireGuard optional values and SOCKS credentials survive manual entry', () 
   }).outbound!
   assert.equal(socks.password, ' example ')
   assert.equal(socks.version, '5')
+})
+test('manual WireGuard entry defaults bare host prefixes and keeps explicit ones', () => {
+  const fields = {
+    ...base,
+    protocol: 'wireguard',
+    privateKey: 'a',
+    peerKey: 'b',
+    endpoint: 'vpn.example.test:51820',
+  }
+  const wg = manualConnection({
+    ...fields,
+    address: '10.1.0.2, 2001:db8::2, 10.2.0.3/24, 2001:db8:1::2/64',
+  }).wireguard!
+  assert.deepEqual(wg.address, ['10.1.0.2/32', '2001:db8::2/128', '10.2.0.3/24', '2001:db8:1::2/64'])
+  assert.equal(wg.peer.endpoint, 'vpn.example.test:51820')
+  assert.throws(() => manualConnection({ ...fields, address: '  ' }), /address/)
 })
 test('imports links and endpoint wrappers while rejecting malformed containers', () => {
   assert.equal(importConnections('vless://example', 'x.txt')[0]!.type, 'link')

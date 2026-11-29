@@ -50,6 +50,7 @@ func (s *Server) journalPage(w http.ResponseWriter, r *http.Request) {
 	}
 	v := r.URL.Query()
 	q := journal.Query{Text: v.Get("q"), Filters: map[string]string{}}
+	q.HideQUICCancel = k == journal.System && v.Get("hide_quic_cancel") == "1"
 	q.Before, _ = strconv.ParseUint(v.Get("before"), 10, 64)
 	q.Limit, _ = strconv.Atoi(v.Get("limit"))
 	for _, f := range journal.Fields[k] {
@@ -78,6 +79,16 @@ func (s *Server) journalStream(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	fmt.Fprint(w, ": ok\n\n")
 	flusher.Flush()
+	generation := j.Generation()
+	eventPrefix := "id: " + generation + "\ndata: "
+	// EventSource can retain an earlier ID across reconnects. Tag each payload too.
+	writeEntry := func(entry journal.Entry) {
+		raw, _ := json.Marshal(struct {
+			journal.Entry
+			Generation string `json:"generation"`
+		}{entry, generation})
+		fmt.Fprintf(w, "%s%s\n\n", eventPrefix, raw)
+	}
 	ping := time.NewTicker(20 * time.Second)
 	defer ping.Stop()
 	for {
@@ -88,12 +99,10 @@ func (s *Server) journalStream(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprint(w, ": ping\n\n")
 			flusher.Flush()
 		case e := <-ch:
-			raw, _ := json.Marshal(e)
-			fmt.Fprintf(w, "data: %s\n\n", raw)
+			writeEntry(e)
 			// Batch writes to avoid flushing once per entry under load.
 			for n := len(ch); n > 0; n-- {
-				raw, _ = json.Marshal(<-ch)
-				fmt.Fprintf(w, "data: %s\n\n", raw)
+				writeEntry(<-ch)
 			}
 			flusher.Flush()
 		}

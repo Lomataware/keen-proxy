@@ -26,7 +26,7 @@ func TestPolicyStrictAndExplicitDirectFallback(t *testing.T) {
 	for _, fallback := range []bool{false, true} {
 		route := ""
 		s := New(Config{Upstreams: []model.Upstream{u}, DialContext: func(context.Context, string, string) (net.Conn, error) { return nil, fmt.Errorf("tunnel down") }, DirectFallback: fallback, OnRoute: func(r string) { route = r }})
-		resp := s.ResolveRaw(context.Background(), q)
+		resp, _ := s.ResolveRaw(context.Background(), q)
 		if fallback {
 			if resp.Rcode != 0 || route != "direct-fallback" {
 				t.Fatal(resp, route)
@@ -53,7 +53,7 @@ func TestRefusedResponseDoesNotBypassResolver(t *testing.T) {
 	s := New(Config{Upstreams: []model.Upstream{u}})
 	q := new(dns.Msg)
 	q.SetQuestion("example.com.", dns.TypeA)
-	if r := s.ResolveRaw(context.Background(), q); r.Rcode != dns.RcodeRefused {
+	if r, _ := s.ResolveRaw(context.Background(), q); r.Rcode != dns.RcodeRefused {
 		t.Fatal("upstream policy bypassed", r)
 	}
 	if !s.ups[0].available(time.Now()) {

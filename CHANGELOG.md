@@ -2,12 +2,22 @@
 
 ## Unreleased
 
+- Hide exact sing-box remote QUIC stream cancellations with code zero by default in the System journal view. The checkbox restores them; stored records and exports are unchanged.
+- Preserve the journal page boundary during live pagination and retain matching live records during a journal refresh.
+- Detect older journal streams after rollback, and protect unapplied changes when the panel needs to reload.
+- Refresh short-lived DNS fallback addresses before expiry without extending their TTL, and distinguish expired addresses from answers with no cacheable IPv4 in Groups.
 - Keep TCP DNS in the DNS frontend after firewall repair, use the bound DNS port when it is allocated dynamically, and exclude IPv6 peers from IPv4 firewall rules.
 - Preserve existing TPROXY policy routes when activating TPROXY, and restore the previous firewall plan even if the Apply request is canceled.
+- Intercept traffic and discover ARP clients on additional IPv4-numbered LAN interfaces, including routing by IPv4 subnet on router-hosted WireGuard interfaces.
+- Suggest discovered IPv4 LAN networks without changing routing until Apply, and filter the router VPN wizard to recognized tunnel interfaces.
+- Show network inheritance and let users edit or reset device overrides inline without enabling clients during discovery.
+- Show a MAC discovered at several IPv4 addresses as unresolved and mark its learned device override inactive, while static IP and Off policies stay active.
+- Offer separate VPN ingress subnet hints and stage VPN network policies with participation off.
 - Reject null, trailing JSON documents, and oversized configuration requests without replacing the current configuration.
 - Preserve edits made while Apply is in progress or a session is renewed, discard them on explicit logout, distinguish stale status from a failed Apply, and let users retry an initial configuration load.
 - Keep credentials out of redacted demo exports and require applied connection profiles for DNS-through-connection checks.
 - Preserve repeated WireGuard address lists on import and recognize router-interface outbounds in sing-box JSON.
+- Accept bare WireGuard interface addresses on `.conf` import and manual entry, and accept client `ListenPort` metadata without changing the peer endpoint or pinning the local port.
 - Validate staged releases before stopping the service, require planned UDP interception after replacement, and preserve recovery files if rollback cannot restore the whole installation.
 - Preserve the previous build variant for rollback, verify installed tag and variant before a queued update, and restore a partially removed forwarding guard before attempting uninstall recovery.
 - Add router-interface connections to the wizard, using Keenetic interface descriptions when they match and kernel interface names on OpenWrt.

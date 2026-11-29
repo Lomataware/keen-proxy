@@ -8,6 +8,23 @@ import { manualConnection } from '../src/connectionDraft.ts'
 import { routerInterfaceName } from '../src/routerInterface.ts'
 import { snapshotBundledPreset, stageBundledPreset } from '../src/presetDraft.ts'
 import type { Connection } from '../src/types.ts'
+import { isRemoteQUICCancel } from '../src/journal.ts'
+
+test('the system journal hides only exact remote QUIC cancellations before pagination', async () => {
+  const cancel = 'connection: connection upload closed: stream 276 canceled by remote with error code 0'
+  const entry = { id: 1, time: '2026-01-01T00:00:00Z', level: 'ERROR', source: 'sing-box', message: cancel }
+  assert.equal(isRemoteQUICCancel(entry), true)
+  assert.equal(isRemoteQUICCancel({ ...entry, message: cancel.replace('upload', 'download') }), true)
+  assert.equal(isRemoteQUICCancel({ ...entry, message: cancel.replace('remote', 'local') }), false)
+  assert.equal(isRemoteQUICCancel({ ...entry, message: cancel.replace(/0$/, '1') }), false)
+  assert.equal(isRemoteQUICCancel({ ...entry, message: `${cancel}\n` }), false)
+  assert.equal(isRemoteQUICCancel({ ...entry, source: 'keenproxy' }), false)
+  const filtered = await api.journal('system', { hide_quic_cancel: '1', level: 'ERROR', limit: 1 })
+  assert.deepEqual(filtered.entries.map(e => e.message), ['connection: connection upload closed: i/o timeout'])
+  assert.equal(filtered.has_more, false)
+  const all = await api.journal('system', { level: 'ERROR' })
+  assert.ok(all.entries.some(e => e.message === cancel && e.level === 'ERROR'))
+})
 
 async function readConfigExport(redacted = false) {
   const url = api.configExportURL(redacted)
@@ -103,17 +120,21 @@ test('demo validates then applies an interface profile without altering raw prof
   const original = await api.config()
   t.after(async () => { await api.saveConfig(original) })
   const devices = await api.interfaces()
-  assert.ok(devices.some(device => device.name === original.lan.interface && device.up))
-  assert.ok(devices.some(device => device.name === original.lan.wan && device.label === 'Internet' && device.up))
+  assert.deepEqual(devices, [
+    { name: 'br0', label: 'LAN', up: true, kind: 'bridge', role: 'lan', ipv4_subnets: ['192.168.7.0/24'] },
+    { name: 'br-guest', label: 'Guest', up: true, kind: 'bridge', role: 'lan', ipv4_subnets: ['192.168.50.0/24'] },
+    { name: 'eth3', label: 'Internet', up: true, kind: 'ether', role: 'wan', ipv4_subnets: ['198.51.100.0/24'] },
+    { name: 'nwg0', label: 'Home WireGuard', up: true, kind: 'wireguard', role: 'vpn-server', ipv4_subnets: ['10.20.0.0/24'] },
+    { name: 'wg0', up: false, kind: 'wireguard', role: 'vpn-candidate' },
+  ])
   const labeled = devices.find(device => device.name === 'nwg0')!
   assert.equal(routerInterfaceName(labeled), 'Home WireGuard')
-  const unlabeled = devices.find(device => device.name === 'wg0')!
-  assert.deepEqual(unlabeled, { name: 'wg0', up: false })
-  assert.equal(routerInterfaceName(unlabeled), 'wg0')
+  const candidate = devices.find(device => device.name === 'wg0')!
+  assert.equal(routerInterfaceName(candidate), 'wg0')
 
   const draft = structuredClone(original)
   const connection = manualConnection({
-    protocol: 'router-interface', id: 'home-wg', name: routerInterfaceName(labeled), routerDevice: labeled.name,
+    protocol: 'router-interface', id: 'router-wg', name: routerInterfaceName(candidate), routerDevice: candidate.name,
   })
   const raw = {
     id: 'raw-options', name: 'Raw direct', type: 'singbox' as const,
@@ -125,6 +146,57 @@ test('demo validates then applies an interface profile without altering raw prof
   await api.saveConfig(draft)
   assert.deepEqual((await api.config()).connections, draft.connections)
   assert.equal((await api.diagnosticCheck(connection.id)).demo, true)
+})
+
+test('demo validates, applies and exports additional ingress interfaces in order', async (t) => {
+  const original = await api.config()
+  t.after(async () => { await api.saveConfig(original) })
+  const draft = await api.config()
+  const names = ['wg0', 'offline._lan-2', 'eth0+aux']
+  draft.lan.additional_interfaces = names
+  assert.equal((await api.validateConfig(draft)).ok, true)
+  draft.dns.listen = '127.0.0.1:5353'
+  await assert.rejects(api.validateConfig(draft), /dns\.listen:.*IPv4 wildcard/)
+  for (const listen of [':5353', '[::]:5353', '[::ffff:0.0.0.0]:5353', '0.0.0.0:65536', '0.0.0.0:5353\n']) {
+    draft.dns.listen = listen
+    await assert.rejects(api.validateConfig(draft), /dns\.listen/, listen)
+  }
+  draft.dns.listen = '0.0.0.0:5353'
+  for (const name of ['', '.', '..', '-br1', 'br+', 'br0 br1', 'br0\n', 'br/1', '\u0431\u04401', 'br*', 'br?', 'br[1]', 'abcdefghijklmnop']) {
+    draft.lan.additional_interfaces = [...names, name]
+    await assert.rejects(api.validateConfig(draft), /lan\.additional_interfaces\[3\]: expected one interface name/, name)
+  }
+  for (const name of ['lo', draft.lan.wan, draft.lan.interface, names[0]!]) {
+    draft.lan.additional_interfaces = [...names, name]
+    await assert.rejects(api.saveConfig(draft), /lan\.additional_interfaces\[3\]: (cannot use|duplicate)/, name)
+  }
+  assert.deepEqual(await api.config(), original)
+  draft.lan.interface = 'lo'
+  await assert.rejects(api.validateConfig(draft), /lan\.interface: cannot use loopback/)
+  draft.lan.interface = original.lan.interface
+
+  draft.lan.additional_interfaces = names
+  assert.equal((await api.validateConfig(draft)).ok, true)
+  assert.equal((await api.status()).dns, original.dns.listen)
+  assert.deepEqual((await api.saveConfig(draft)).lan, draft.lan)
+  assert.equal((await api.status()).dns, draft.dns.listen)
+  assert.deepEqual(await api.previousConfig(), original)
+  assert.deepEqual((await readConfigExport()).lan, draft.lan)
+  assert.deepEqual((await readConfigExport(true)).lan, {
+    interface: 'interface:1', wan: 'interface:2', additional_interfaces: ['interface:3', 'interface:4', 'interface:5'],
+  })
+  assert.deepEqual((await api.config()).lan, draft.lan)
+
+  draft.lan.wan = ''
+  await api.saveConfig(draft)
+  assert.deepEqual((await readConfigExport(true)).lan, {
+    interface: 'interface:1', wan: '', additional_interfaces: ['interface:2', 'interface:3', 'interface:4'],
+  })
+
+  draft.lan.additional_interfaces = []
+  draft.dns.listen = original.dns.listen
+  assert.equal(Object.hasOwn((await api.saveConfig(draft)).lan, 'additional_interfaces'), false)
+  assert.deepEqual((await api.previousConfig()).lan.additional_interfaces, names)
 })
 
 test('demo DNS Check previews draft DNS but only uses applied connection profiles', async (t) => {
@@ -345,6 +417,22 @@ test('demo support YAML removes protocol payloads and other sensitive fields wit
   assert.deepEqual(await api.config(), applied)
 })
 
+test('demo redacted YAML aliases network names while ordinary backup keeps them', async (t) => {
+  const original = await api.config()
+  t.after(async () => { await api.saveConfig(original) })
+  const draft = await api.config()
+  draft.networks = [{ name: 'br-wan', cidr: '192.0.2.0/24', mode: 'split' }]
+  await api.saveConfig(draft)
+
+  const redacted = await readConfigExport(true)
+  assert.equal(redacted.networks.length, 1)
+  assert.match(redacted.networks[0].name, /^network:/)
+  assert.equal(redacted.networks[0].name.includes('br-wan'), false)
+
+  const backup = await readConfigExport()
+  assert.equal(backup.networks[0].name, 'br-wan')
+})
+
 test('demo updates, rolls back, and saves a schedule without fetching', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-07T02:00:00Z') })
   t.mock.method(globalThis, 'fetch', async () => { throw new Error('Unexpected network request') })
@@ -389,14 +477,20 @@ test('demo updates, rolls back, and saves a schedule without fetching', async (t
 
 test('demo journal streams new records and stops after close', async (t) => {
   t.mock.timers.enable({ apis: ['setInterval', 'Date'], now: Date.now() })
-  const previous = (await api.journal('routes', {})).entries[0]!
+  const { entries: [previous], generation } = await api.journal('routes', {})
+  assert.ok(generation)
   const stream = api.journalStream('routes')
   t.after(() => stream.close())
   const seen: number[] = []
-  stream.onmessage = (event) => seen.push(JSON.parse(event.data).id)
+  stream.onmessage = (event) => {
+    assert.equal(event.lastEventId, generation)
+    const entry = JSON.parse(event.data)
+    assert.equal(entry.generation, generation)
+    seen.push(entry.id)
+  }
   t.mock.timers.tick(3000)
   assert.equal(seen.length, 1)
-  assert.ok(seen[0]! > previous.id)
+  assert.ok(seen[0]! > previous!.id)
   stream.close()
   t.mock.timers.tick(6000)
   assert.equal(seen.length, 1)

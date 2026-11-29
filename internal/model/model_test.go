@@ -53,6 +53,62 @@ func TestParseValid(t *testing.T) {
 	}
 }
 
+func TestLANRejectsInvalidIngressBeforeCompilation(t *testing.T) {
+	for _, tc := range []struct{ config, field string }{
+		{`lan: {interface: "br0,br1"}`, "lan.interface"},
+		{`lan: {interface: "br0, br1"}`, "lan.interface"},
+		{`lan: {additional_interfaces: ["br+"]}`, "lan.additional_interfaces[0]"},
+		{`lan: {additional_interfaces: ["br*"]}`, "lan.additional_interfaces[0]"},
+		{`lan: {additional_interfaces: ["br?"]}`, "lan.additional_interfaces[0]"},
+		{`lan: {additional_interfaces: [123, br1]}`, "lan.additional_interfaces[0]"},
+		{`lan: {additional_interfaces: [br1, null]}`, "lan.additional_interfaces[1]"},
+		{`lan: {additional_interfaces: ["-eth0"]}`, "lan.additional_interfaces[0]"},
+		{`lan: {additional_interfaces: ["abcdefghijklmnop"]}`, "lan.additional_interfaces[0]"},
+		{`lan: {additional_interfaces: [br0]}`, "duplicate interface"},
+		{`lan: {additional_interfaces: [br1, br1]}`, "duplicate interface"},
+		{`lan: {additional_interfaces: [lo]}`, "loopback"},
+		{`lan: {interface: lo, additional_interfaces: [br1]}`, "loopback"},
+		{`lan: {interface: lo, wan: lo}`, "loopback"},
+		{`lan: {wan: eth3, additional_interfaces: [eth3]}`, "configured WAN"},
+		{"lan: {additional_interfaces: [br1]}\ndns: {listen: '127.0.0.1:5354'}", "dns.listen"},
+	} {
+		t.Run(tc.config, func(t *testing.T) {
+			if _, err := Parse([]byte(tc.config)); err == nil || !strings.Contains(err.Error(), tc.field) {
+				t.Fatalf("configuration should be rejected at %s: %v", tc.field, err)
+			}
+		})
+	}
+	// The historical single-ingress loopback setup remains loadable.
+	if _, err := Parse([]byte(`lan: {interface: lo}`)); err != nil {
+		t.Fatalf("legacy loopback ingress must load: %v", err)
+	}
+	if _, err := Parse([]byte(`lan: {interface: "guest~lab", additional_interfaces: [br-lan.30, nwg0, "123", "lan+guest"]}`)); err != nil {
+		t.Fatalf("literal names must not require installed links: %v", err)
+	}
+}
+
+func TestMultiLANRejectsOversizedFirewallPlan(t *testing.T) {
+	var cfg Config
+	cfg.Defaults()
+	for i := 1; i <= 64; i++ {
+		cfg.LAN.AdditionalInterfaces = append(cfg.LAN.AdditionalInterfaces, fmt.Sprintf("guest%d", i))
+		cfg.DNS.BypassSources = append(cfg.DNS.BypassSources, fmt.Sprintf("198.51.100.%d", i))
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("configuration still fits the rule budget: %v", err)
+	}
+	for i := 65; i <= 128; i++ {
+		cfg.DNS.BypassSources = append(cfg.DNS.BypassSources, fmt.Sprintf("198.51.100.%d", i))
+	}
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "firewall rule budget") {
+		t.Fatalf("oversized rule expansion should be rejected: %v", err)
+	}
+	cfg.LAN.AdditionalInterfaces = nil
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("unchanged single-interface configuration: %v", err)
+	}
+}
+
 func TestValidateCollectsAllErrors(t *testing.T) {
 	bad := strings.NewReplacer(
 		"target: fi\n    entries", "target: nope\n    entries",

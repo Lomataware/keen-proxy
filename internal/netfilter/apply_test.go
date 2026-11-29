@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -13,9 +14,10 @@ import (
 
 // fakeRunner records calls and fails -C checks for jumps listed in missing.
 type fakeRunner struct {
-	calls   []string
-	missing map[string]bool // "table/from/to"
-	deleted map[string]int
+	calls     []string
+	missing   map[string]bool // "table/from/to"
+	deleted   map[string]int
+	deleteErr error
 }
 
 func (r *fakeRunner) Run(_ context.Context, stdin, name string, args ...string) error {
@@ -35,8 +37,11 @@ func (r *fakeRunner) Run(_ context.Context, stdin, name string, args ...string) 
 				return errors.New("rule missing")
 			}
 		case "-D":
+			if r.deleteErr != nil {
+				return r.deleteErr
+			}
 			if r.deleted[key] >= 2 { // the chain contained two duplicate jumps
-				return errors.New("rule missing")
+				return &exec.ExitError{Stderr: []byte("Bad rule (does a matching rule exist in that chain?)")}
 			}
 			r.deleted[key]++
 		}
@@ -157,6 +162,20 @@ func TestRemoveDeletesJumpsBeforeChains(t *testing.T) {
 	}
 	if r.deleted["nat/PREROUTING/KEENPROXY_DNS"] != 2 {
 		t.Errorf("all duplicate jumps must be removed: %v", r.deleted)
+	}
+}
+
+func TestRemovePreservesDetachFailure(t *testing.T) {
+	lockErr := errors.New("xtables lock is busy")
+	r := &fakeRunner{deleteErr: lockErr}
+	f := &Firewall{Run: r, IPTables: "iptables"}
+	if err := f.Remove(t.Context(), testPlan(model.InterceptTProxy)); !errors.Is(err, lockErr) {
+		t.Fatalf("Remove returned %v, want detach error", err)
+	}
+	for _, call := range r.calls {
+		if strings.Contains(call, " -F ") || strings.Contains(call, " -X ") {
+			t.Fatalf("mutated a chain with unconfirmed jump removal: %s", call)
+		}
 	}
 }
 
