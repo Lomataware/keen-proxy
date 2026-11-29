@@ -79,6 +79,8 @@ A separate candidate-only AWG run proves traffic and records its memory. It stay
 
 Reports, raw samples, transfer evidence, logs, and build identities are retained under `.agents-work/memory-regression/`. **Memory regression** uploads that comparison evidence even when the job fails. **AWG stress (320 MiB)** uploads its own `awg-stress-<run>-<attempt>` artifact with the same evidence coverage, including failures. **Router builds** uploads no memory evidence. Review the report before changing a threshold or baseline; do not raise a budget merely to make a regression green. A threshold or baseline change requires a separate rationale and before/after measurements.
 
+If AWG stress fails on an individual stream's progress deadline under load, look for `results/stress/stress.artifacts/live-stall.json` in that attempt's artifact. It contains the rejected traffic publication, stream index, and client port mapping. When the RSS sample is available and below the ceiling, it also includes bounded TCP socket snapshots taken before the test stops the client. The snapshots are sequential and do not by themselves identify the cause of the stall.
+
 The fixture runs at the Docker server's native Linux architecture. Results are not an ARM64/MIPS hardware certification, a long-duration leak audit, or a DNS-leak/security guarantee. The gates measure the full daemon with production protocol features but without embedded UI assets; router cross-builds still compile the normal UI-enabled binaries. Public local build entry points do not bypass either gate when Docker is unavailable. The CI-only router targets compile without those gates and are not a local substitute for them.
 
 ### Runtime and conflicting host measurements
@@ -125,6 +127,8 @@ Historical release-asset recovery from `main` is explicitly limited by Git ances
 Maintain matching Markdown filenames under `docs/en/` and `docs/ru/`. Navigation is configured in `mkdocs.yml`; the i18n plugin creates language switching and localized search/navigation. Add screenshots under `docs/assets/screenshots/` in both UI languages. Capture only synthetic sessions and update related captions when screens change.
 
 Demo mode replaces imports of the API module with `web/src/demo/api.ts` through a Vite alias. Its `satisfies` contract catches differences from the normal API. Add behavior tests when extending the adapter; do not add backend networking to simulate a feature.
+
+Journal pages and each SSE JSON payload expose an opaque `generation` for the journal instance. SSE also sends it as the event ID, but an EventSource can retain that ID across reconnects, so clients must read the payload field. An instance can reuse entry IDs after a restart; only combine records or reuse a pagination cursor within the same generation. The SSE ID is not a replay cursor.
 
 ## GitHub Pages
 

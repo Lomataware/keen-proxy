@@ -8,6 +8,23 @@ import { manualConnection } from '../src/connectionDraft.ts'
 import { routerInterfaceName } from '../src/routerInterface.ts'
 import { snapshotBundledPreset, stageBundledPreset } from '../src/presetDraft.ts'
 import type { Connection } from '../src/types.ts'
+import { isRemoteQUICCancel } from '../src/journal.ts'
+
+test('the system journal hides only exact remote QUIC cancellations before pagination', async () => {
+  const cancel = 'connection: connection upload closed: stream 276 canceled by remote with error code 0'
+  const entry = { id: 1, time: '2026-01-01T00:00:00Z', level: 'ERROR', source: 'sing-box', message: cancel }
+  assert.equal(isRemoteQUICCancel(entry), true)
+  assert.equal(isRemoteQUICCancel({ ...entry, message: cancel.replace('upload', 'download') }), true)
+  assert.equal(isRemoteQUICCancel({ ...entry, message: cancel.replace('remote', 'local') }), false)
+  assert.equal(isRemoteQUICCancel({ ...entry, message: cancel.replace(/0$/, '1') }), false)
+  assert.equal(isRemoteQUICCancel({ ...entry, message: `${cancel}\n` }), false)
+  assert.equal(isRemoteQUICCancel({ ...entry, source: 'keenproxy' }), false)
+  const filtered = await api.journal('system', { hide_quic_cancel: '1', level: 'ERROR', limit: 1 })
+  assert.deepEqual(filtered.entries.map(e => e.message), ['connection: connection upload closed: i/o timeout'])
+  assert.equal(filtered.has_more, false)
+  const all = await api.journal('system', { level: 'ERROR' })
+  assert.ok(all.entries.some(e => e.message === cancel && e.level === 'ERROR'))
+})
 
 async function readConfigExport(redacted = false) {
   const url = api.configExportURL(redacted)
@@ -387,14 +404,20 @@ test('demo updates, rolls back, and saves a schedule without fetching', async (t
 
 test('demo journal streams new records and stops after close', async (t) => {
   t.mock.timers.enable({ apis: ['setInterval', 'Date'], now: Date.now() })
-  const previous = (await api.journal('routes', {})).entries[0]!
+  const { entries: [previous], generation } = await api.journal('routes', {})
+  assert.ok(generation)
   const stream = api.journalStream('routes')
   t.after(() => stream.close())
   const seen: number[] = []
-  stream.onmessage = (event) => seen.push(JSON.parse(event.data).id)
+  stream.onmessage = (event) => {
+    assert.equal(event.lastEventId, generation)
+    const entry = JSON.parse(event.data)
+    assert.equal(entry.generation, generation)
+    seen.push(entry.id)
+  }
   t.mock.timers.tick(3000)
   assert.equal(seen.length, 1)
-  assert.ok(seen[0]! > previous.id)
+  assert.ok(seen[0]! > previous!.id)
   stream.close()
   t.mock.timers.tick(6000)
   assert.equal(seen.length, 1)

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bufio"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/daemon"
 	"github.com/ordo-systems/keen-proxy/internal/journal"
@@ -360,5 +362,101 @@ func TestJournalEndpoints(t *testing.T) {
 	if !strings.Contains(w.Header().Get("Content-Disposition"), "keenproxy-system-") || strings.Contains(w.Body.String(), "secret") ||
 		!strings.Contains(w.Body.String(), "appeared in message") {
 		t.Errorf("export: %q\n%s", w.Header().Get("Content-Disposition"), w.Body)
+	}
+}
+
+func TestJournalGenerationMatchesStream(t *testing.T) {
+	s, d := newServer()
+	h := s.Handler()
+	w := do(t, h, "GET", "/api/journal/system", "", "secret", lan)
+	var page journal.Page
+	if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil || page.Generation == "" || len(page.Entries) != 0 {
+		t.Fatalf("empty page generation: %d %s (%v)", w.Code, w.Body, err)
+	}
+	if other := journal.New(journal.Options{}).Find(journal.Query{}, nil).Generation; other == page.Generation {
+		t.Fatal("different journals share a generation")
+	}
+	server := httptest.NewServer(h)
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+"/api/journal/system/stream", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer secret")
+	resp, err := server.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("stream status: %d", resp.StatusCode)
+	}
+	messages := []string{"first stream record", "second stream record", "third stream record"}
+	for _, message := range messages {
+		d.journals[journal.System].Add(journal.Entry{Message: message})
+	}
+	scanner := bufio.NewScanner(resp.Body)
+	if !scanner.Scan() || scanner.Text() != ": ok" || !scanner.Scan() || scanner.Text() != "" {
+		t.Fatalf("expected initial SSE comment and separator: %q (%v)", scanner.Text(), scanner.Err())
+	}
+	for _, message := range messages {
+		if !scanner.Scan() || scanner.Text() != "id: "+page.Generation || !scanner.Scan() {
+			t.Fatalf("expected event ID and data for %q: %q (%v)", message, scanner.Text(), scanner.Err())
+		}
+		data, ok := strings.CutPrefix(scanner.Text(), "data: ")
+		var event struct {
+			journal.Entry
+			Generation string `json:"generation"`
+		}
+		if err := json.Unmarshal([]byte(data), &event); !ok || err != nil || event.Generation != page.Generation || event.Message != message || event.ID == 0 {
+			t.Fatalf("invalid event for %q: %q (%v)", message, data, err)
+		}
+		if !scanner.Scan() || scanner.Text() != "" {
+			t.Fatalf("missing event separator after %q", message)
+		}
+	}
+}
+
+func TestJournalQUICCancelFilter(t *testing.T) {
+	s, d := newServer()
+	h := s.Handler()
+	cancel := "connection: connection upload closed: stream 276 canceled by remote with error code 0"
+	entries := []journal.Entry{
+		{Level: "ERROR", Source: "sing-box", Message: "connection: connection upload closed: i/o timeout"},
+		{Level: "ERROR", Source: "sing-box", Message: strings.TrimSuffix(cancel, "0") + "1"},
+		{Level: "ERROR", Source: "keenproxy", Message: cancel},
+		{Level: "ERROR", Source: "sing-box", Message: cancel + ": more context"},
+		{Level: "ERROR", Source: "sing-box", Message: cancel},
+		{Level: "ERROR", Source: "sing-box", Message: strings.Replace(cancel, "upload", "download", 1)},
+	}
+	for _, e := range entries {
+		d.journals[journal.System].Add(e)
+	}
+	page := func(query string) journal.Page {
+		t.Helper()
+		w := do(t, h, "GET", "/api/journal/system"+query, "", "secret", lan)
+		var p journal.Page
+		if err := json.Unmarshal(w.Body.Bytes(), &p); w.Code != http.StatusOK || err != nil {
+			t.Fatalf("journal: %d %s", w.Code, w.Body)
+		}
+		return p
+	}
+	p := page("?hide_quic_cancel=1&level=ERROR&limit=2")
+	if len(p.Entries) != 2 || !p.HasMore || p.Entries[0].Message != entries[3].Message || p.Entries[1].Source != "keenproxy" {
+		t.Fatalf("first filtered page: %+v", p)
+	}
+	p = page("?hide_quic_cancel=1&level=ERROR&limit=2&before=" + strconv.FormatUint(p.Entries[1].ID, 10))
+	if len(p.Entries) != 2 || p.HasMore || p.Entries[0].Message != entries[1].Message || p.Entries[1].Message != entries[0].Message {
+		t.Fatalf("second filtered page: %+v", p)
+	}
+	p = page("")
+	if len(p.Entries) != len(entries) || p.Entries[1].Message != cancel || p.Entries[1].Level != "ERROR" {
+		t.Fatalf("unfiltered page: %+v", p)
+	}
+	w := do(t, h, "GET", "/api/journal/system/export?since=1h&hide_quic_cancel=1", "", "secret", lan)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "ERROR  sing-box  "+cancel+"\n") {
+		t.Fatalf("export did not retain the original error: %d %s", w.Code, w.Body)
 	}
 }

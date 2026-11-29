@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Hide exact sing-box remote QUIC stream cancellations with code zero by default in the System journal view. The checkbox restores them; stored records and exports are unchanged.
+- Preserve the journal page boundary during live pagination and retain matching live records during a journal refresh.
+- Detect older journal streams after rollback, and protect unapplied changes when the panel needs to reload.
 - Refresh short-lived DNS fallback addresses before expiry without extending their TTL, and distinguish expired addresses from answers with no cacheable IPv4 in Groups.
 - Keep TCP DNS in the DNS frontend after firewall repair, use the bound DNS port when it is allocated dynamically, and exclude IPv6 peers from IPv4 firewall rules.
 - Preserve existing TPROXY policy routes when activating TPROXY, and restore the previous firewall plan even if the Apply request is canceled.

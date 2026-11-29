@@ -287,6 +287,7 @@ export interface JournalEntry {
 
 // Server-filtered entries with pagination state and column-filter choices.
 export interface JournalPage {
+  generation: string
   entries: JournalEntry[]
   has_more: boolean
   facets: Record<string, string[]>
