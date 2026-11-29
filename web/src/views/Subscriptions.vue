@@ -23,6 +23,7 @@ const busy = ref<Record<string, boolean>>({})
 
 const showForm = ref(false)
 const isNew = ref(false)
+let editRevision: string | undefined
 const form = ref({ id: '', name: '', url: '', mode: 'auto' as SubscriptionMode, selected: undefined as string | undefined, auto_update: true, minutes: 10 })
 const preview = ref<SubscriptionPreview | null>(null)
 const previewBusy = ref(false)
@@ -48,6 +49,7 @@ function openAdd() {
 }
 function openEdit(s: Subscription) {
   isNew.value = false
+  editRevision = cfg.value.revision
   form.value = { id: s.id, name: s.name, url: s.url, mode: s.mode, selected: s.selected, auto_update: s.auto_update, minutes: Math.max(1, Math.round((s.refresh_interval || 600) / 60)) }
   preview.value = null
   previewError.value = ''
@@ -86,6 +88,11 @@ async function runPreview() {
 }
 function saveForm() {
   const f = form.value
+  if (!isNew.value && (editRevision !== cfg.value.revision || !subs.value.some(s => s.id === f.id))) {
+    message.error(t('subs.staleEdit'))
+    showForm.value = false
+    return
+  }
   if (!validURL(f.url)) {
     message.error(t('subs.urlInvalid'))
     return
@@ -96,17 +103,20 @@ function saveForm() {
   }
   let name = f.name.trim()
   if (!name) name = new URL(f.url).hostname
+  const existing = subs.value.find((s) => s.id === f.id)
   const patch = {
     name, url: f.url.trim(), mode: f.mode,
     selected: f.mode === 'manual' ? f.selected : undefined,
+    selection_required: f.mode === 'manual' && !f.selected && existing
+      ? (existing.selection_required || members(existing).length > 0 || undefined)
+      : undefined,
     auto_update: f.auto_update,
     refresh_interval: f.auto_update ? Math.round(f.minutes * 60) : undefined,
   }
   if (isNew.value) {
     subs.value.push({ id: f.id, ...patch })
   } else {
-    const s = subs.value.find((x) => x.id === f.id)
-    if (s) Object.assign(s, patch)
+    if (existing) Object.assign(existing, patch)
   }
   showForm.value = false
   message.success(t('subs.saved'))
@@ -143,14 +153,21 @@ function remove(s: Subscription) {
   })
 }
 function setMode(s: Subscription, mode: SubscriptionMode) {
+  if (s.mode === mode) return
   s.mode = mode
   if (mode === 'manual') {
     if (!s.selected || !members(s).some((c) => c.id === s.selected && !c.disabled)) {
       s.selected = members(s).find((c) => !c.disabled)?.id
     }
+    if (!s.selected && members(s).length > 0) s.selection_required = true
   } else {
     delete s.selected
+    delete s.selection_required
   }
+}
+function selectMember(s: Subscription, id: string) {
+  s.selected = id
+  delete s.selection_required
 }
 async function refresh(s: Subscription) {
   busy.value[s.id] = true
@@ -169,9 +186,24 @@ async function refresh(s: Subscription) {
 // Apply the staged revision without re-downloading: the provider may be
 // unreachable now, and a newer revision must not slip in unreviewed. The
 // revision binds the confirmation to exactly the list the panel displayed.
-async function applyNow(s: Subscription) {
+function canApplyNow(s: Subscription, revision = info(s)?.pending_revision): revision is string {
+  return !!revision && !busy.value[s.id] && !store.state.applying && !store.dirty.value &&
+    !!cfg.value.revision && cfg.value.revision === status.value?.config_revision &&
+    revision === info(s)?.pending_revision
+}
+function confirmApplyNow(s: Subscription) {
   const revision = info(s)?.pending_revision
-  if (!revision) {
+  if (!canApplyNow(s, revision)) return
+  dialog.warning({
+    title: t('subs.applyNow'),
+    content: t('subs.confirmApply'),
+    positiveText: t('subs.applyNow'),
+    negativeText: t('common.cancel'),
+    onPositiveClick: () => applyNow(s, revision),
+  })
+}
+async function applyNow(s: Subscription, revision: string) {
+  if (!canApplyNow(s, revision)) {
     message.error(t('subs.staleRevision'))
     await store.refreshStatus().catch(() => {})
     return
@@ -193,12 +225,12 @@ async function applyNow(s: Subscription) {
     busy.value[s.id] = false
   }
 }
-// A disabled manual selection blocks traffic until another server is chosen;
-// surface that instead of letting the operator wonder where the tunnel went.
+// A lost or disabled manual selection blocks traffic until another server is chosen.
 function manualBlocked(s: Subscription): boolean {
-  if (s.disabled || s.mode !== 'manual' || !s.selected) return false
-  const c = members(s).find((x) => x.id === s.selected)
-  return !c || !!c.disabled
+  if (s.disabled || s.mode !== 'manual') return false
+  if (s.selection_required) return true
+  const list = members(s)
+  return s.selected ? !list.some((c) => c.id === s.selected && !c.disabled) : list.length > 0
 }
 function checkedText(iso?: string): string {
   if (!iso || iso.startsWith('0001')) return ''
@@ -275,7 +307,7 @@ function userinfoText(s: Subscription): string {
     <NAlert v-if="info(s)?.pending" type="warning" style="margin-top: 8px">
       <div class="pending">
         <span>{{ t('subs.pending') }}</span>
-        <NButton size="small" type="warning" :loading="busy[s.id]" @click="applyNow(s)">{{ t('subs.applyNow') }}</NButton>
+        <NButton size="small" type="warning" :loading="busy[s.id]" :disabled="!canApplyNow(s)" @click="confirmApplyNow(s)">{{ t('subs.applyNow') }}</NButton>
       </div>
     </NAlert>
 
@@ -303,7 +335,7 @@ function userinfoText(s: Subscription): string {
                   :name="'sub-' + s.id"
                   :checked="s.selected === c.id"
                   :disabled="c.disabled"
-                  @change="s.selected = c.id"
+                  @change="selectMember(s, c.id)"
                 />
                 <NTag v-else-if="info(s)?.active === c.id" size="small" type="success">{{ t('subs.active') }}</NTag>
               </td>

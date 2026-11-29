@@ -28,6 +28,9 @@ type Subscription struct {
 	Mode string `yaml:"mode" json:"mode"`
 	// Selected names a member connection for manual mode.
 	Selected string `yaml:"selected,omitempty" json:"selected,omitempty"`
+	// SelectionRequired distinguishes a lost manual pin from a new feed.
+	// The route stays blocked until the operator changes the selection or mode.
+	SelectionRequired bool `yaml:"selection_required,omitempty" json:"selection_required,omitempty"`
 	// AutoUpdate refreshes the feed periodically and when its tunnel fails.
 	AutoUpdate bool `yaml:"auto_update" json:"auto_update"`
 	// RefreshInterval is the periodic cadence in seconds; zero uses the default.
@@ -114,10 +117,14 @@ func (c *Config) validateSubscriptions(add func(string, ...any), conns map[strin
 			if s.Selected != "" {
 				add("%s: selected is only used in manual mode", where)
 			}
+			if s.SelectionRequired {
+				add("%s: selection_required is only used in manual mode", where)
+			}
 		case SubscriptionManual:
-			// A fresh feed has no members yet; the daemon selects the first
-			// server on materialization. Once members exist, one must be chosen.
-			if s.Selected == "" && len(c.SubscriptionMembers(s.ID)) > 0 {
+			switch {
+			case s.SelectionRequired && s.Selected != "":
+				add("%s: selection_required and selected are mutually exclusive", where)
+			case !s.SelectionRequired && s.Selected == "" && len(c.SubscriptionMembers(s.ID)) > 0:
 				add("%s: manual mode requires selected", where)
 			}
 		default:

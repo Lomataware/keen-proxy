@@ -191,8 +191,11 @@ func demoActive(cfg *model.Config, target string) string {
 		if s.Disabled || len(members) == 0 {
 			return model.TargetBlock
 		}
-		if s.Mode == model.SubscriptionManual && slices.Contains(members, s.Selected) {
-			return s.Selected
+		if s.Mode == model.SubscriptionManual {
+			if slices.Contains(members, s.Selected) {
+				return s.Selected
+			}
+			return model.TargetBlock
 		}
 		return members[0]
 	}

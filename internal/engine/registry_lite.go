@@ -43,6 +43,7 @@ func Context(ctx context.Context) context.Context {
 
 	out := outbound.NewRegistry()
 	direct.RegisterOutbound(out)
+	registerSubscriptionEgress(out)
 	block.RegisterOutbound(out)
 	group.RegisterSelector(out)
 	group.RegisterURLTest(out)

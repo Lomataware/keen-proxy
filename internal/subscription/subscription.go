@@ -64,7 +64,7 @@ func Parse(body []byte) ([]Server, error) {
 			continue
 		}
 		o, err := links.Parse(line)
-		if err != nil {
+		if err != nil || !ValidLinkOutbound(o) {
 			continue
 		}
 		fp := outboundFingerprint(o)
@@ -76,6 +76,9 @@ func Parse(body []byte) ([]Server, error) {
 		if len(out) >= MaxServers {
 			break
 		}
+	}
+	if err := sc.Err(); err != nil {
+		return nil, fmt.Errorf("subscription link list could not be read: %w", err)
 	}
 	if len(out) == 0 {
 		return nil, fmt.Errorf("subscription contains no supported server links")
@@ -109,6 +112,9 @@ func decodeBase64(text string) (string, bool) {
 // maxJSONEntries bounds how many entries one feed may make the parser scan,
 // so a hostile document cannot burn CPU far beyond the server cap.
 const maxJSONEntries = 4096
+
+// Bound the data decoded into a Go object tree independently of the feed cap.
+const maxJSONEntryBytes = 256 << 10
 
 // parseJSON streams one outbound at a time through the profile allowlist.
 // Decoding the whole document first would let an 8 MiB feed allocate far more
@@ -188,22 +194,33 @@ func parseJSONEntries(dec *json.Decoder) ([]Server, error) {
 	seen := map[string]bool{}
 	scanned := 0
 	capped := false
+	var item json.RawMessage
 	for dec.More() {
 		if scanned >= maxJSONEntries || len(out) >= MaxServers {
 			capped = true
 			break
 		}
 		scanned++
-		var item any
 		if err := dec.Decode(&item); err != nil {
 			return nil, fmt.Errorf("subscription JSON: %w", err)
 		}
-		o, ok := item.(map[string]any)
-		if !ok {
+		if len(item) > maxJSONEntryBytes {
+			return nil, fmt.Errorf("subscription JSON profile exceeds %d bytes", maxJSONEntryBytes)
+		}
+		if item[0] != '{' {
 			continue
 		}
+		var o map[string]any
+		if err := json.Unmarshal(item, &o); err != nil {
+			// The raw entry is already valid JSON, but a number outside
+			// float64's range can still fail to decode into an interface value.
+			if _, ok := err.(*json.UnmarshalTypeError); ok {
+				continue
+			}
+			return nil, fmt.Errorf("subscription JSON: %w", err)
+		}
 		name, _ := o["tag"].(string)
-		clean, ok := sanitizeOutbound(o)
+		clean, ok := SanitizeOutbound(o)
 		if !ok {
 			continue
 		}

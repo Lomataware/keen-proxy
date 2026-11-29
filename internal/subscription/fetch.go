@@ -8,9 +8,13 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
+
+	"github.com/ordo-systems/keen-proxy/internal/publicip"
 )
 
 // MaxBodyBytes bounds a subscription download.
@@ -19,23 +23,109 @@ const MaxBodyBytes = 8 << 20
 // maxFeedRedirects bounds the redirect chain one feed download may follow.
 const maxFeedRedirects = 5
 
-// feedClient follows redirects with a feed-specific policy: provider tokens
-// live in the feed URL path and query, and Go derives Referer from the full
+var (
+	errFeedDestination = errors.New("subscription destination is not allowed")
+	sharedIPv4         = netip.MustParsePrefix("100.64.0.0/10")
+)
+
+func newFeedClient(origin netip.Addr) *http.Client {
+	var dialer net.Dialer
+	return &http.Client{
+		// Never use an environment proxy or share connections across fetch policies.
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+				// The transport can outlive the request deadline while dialing.
+				ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+				defer cancel()
+				return dialFeed(ctx, network, address, origin, net.DefaultResolver.LookupNetIP, dialer.DialContext)
+			},
+			ForceAttemptHTTP2:   true,
+			TLSHandshakeTimeout: 10 * time.Second,
+		},
+		CheckRedirect: checkFeedRedirect,
+	}
+}
+
+func dialFeed(ctx context.Context, network, address string, origin netip.Addr,
+	lookup func(context.Context, string, string) ([]netip.Addr, error),
+	dial func(context.Context, string, string) (net.Conn, error),
+) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, err
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		addr := ip.Unmap()
+		// Only a literal matching the configured IP can opt in to local access.
+		explicitLocal := addr == origin.Unmap() && ip.Zone() == origin.Zone() &&
+			(addr.IsPrivate() || addr.IsLoopback() || addr.IsLinkLocalUnicast() || sharedIPv4.Contains(addr))
+		if !explicitLocal && !publicip.Allowed(ip) {
+			return nil, errFeedDestination
+		}
+		return dial(ctx, network, net.JoinHostPort(ip.String(), port))
+	}
+
+	ips, err := lookup(ctx, "ip", host)
+	if err != nil {
+		return nil, err
+	}
+	ips = slices.DeleteFunc(ips, func(ip netip.Addr) bool {
+		return !publicip.Allowed(ip)
+	})
+	deadline, hasDeadline := ctx.Deadline()
+	dialErr := errFeedDestination
+	for i, ip := range ips {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		dialCtx := ctx
+		var cancel context.CancelFunc
+		if remaining := len(ips) - i; hasDeadline && remaining > 1 {
+			// Leave time for the remaining eligible addresses if this one stalls.
+			now := time.Now()
+			dialCtx, cancel = context.WithDeadline(ctx, now.Add(deadline.Sub(now)/time.Duration(remaining)))
+		}
+		// Keep the original HTTP host and TLS name, but do not resolve again when dialing.
+		conn, err := dial(dialCtx, network, net.JoinHostPort(ip.Unmap().String(), port))
+		if cancel != nil {
+			cancel()
+		}
+		if err == nil {
+			return conn, nil
+		}
+		dialErr = err
+	}
+	return nil, dialErr
+}
+
+// checkFeedRedirect keeps provider tokens away from unconfigured origins.
+// Tokens live in the feed URL path and query, and Go derives Referer from the full
 // previous URL, so a cross-host redirect would hand the token to a server the
-// operator never configured. Referer is stripped on every hop and credentials
-// never leave the original host.
-var feedClient = &http.Client{
-	CheckRedirect: func(req *http.Request, via []*http.Request) error {
-		if len(via) >= maxFeedRedirects {
-			return fmt.Errorf("stopped after %d redirects", maxFeedRedirects)
+// operator never configured. Referer is stripped on every hop, credentials
+// stay at the original origin, and an HTTPS feed cannot downgrade to HTTP.
+func checkFeedRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) > maxFeedRedirects {
+		return fmt.Errorf("stopped after %d redirects", maxFeedRedirects)
+	}
+	original := via[0].URL
+	previous := via[len(via)-1].URL
+	if previous.Scheme == "https" && req.URL.Scheme != "https" {
+		return errors.New("subscription redirect cannot downgrade HTTPS")
+	}
+	// A private-IP exception is for the configured service, not every port
+	// on that machine. Public redirects still pass the dial-time policy.
+	if ip, err := netip.ParseAddr(req.URL.Hostname()); err == nil && !publicip.Allowed(ip) {
+		if req.URL.Host != original.Host || req.URL.Scheme != original.Scheme {
+			return errFeedDestination
 		}
-		req.Header.Del("Referer")
-		if len(via) > 0 && req.URL.Host != via[len(via)-1].URL.Host {
-			req.Header.Del("Authorization")
-			req.Header.Del("Cookie")
-		}
-		return nil
-	},
+	}
+	req.Header.Del("Referer")
+	if req.URL.Host != original.Host || req.URL.Scheme != original.Scheme {
+		req.Header.Del("Authorization")
+		req.Header.Del("Cookie")
+		req.URL.User = nil
+	}
+	return nil
 }
 
 // Fetch downloads a subscription body and its traffic accounting header.
@@ -56,7 +146,10 @@ func Fetch(ctx context.Context, rawURL string) ([]byte, *Userinfo, error) {
 	}
 	// Some providers gate feeds on a client User-Agent.
 	req.Header.Set("User-Agent", "KeenProxy")
-	resp, err := feedClient.Do(req)
+	origin, _ := netip.ParseAddr(u.Hostname())
+	client := newFeedClient(origin)
+	defer client.CloseIdleConnections()
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, nil, fetchError(err)
 	}
@@ -83,6 +176,8 @@ func fetchError(err error) error {
 		return errors.New("subscription download timed out")
 	case errors.Is(err, context.Canceled):
 		return errors.New("subscription download canceled")
+	case errors.Is(err, errFeedDestination):
+		return errFeedDestination
 	}
 	var ue *url.Error
 	if errors.As(err, &ue) {
@@ -90,11 +185,6 @@ func fetchError(err error) error {
 		var dnsErr *net.DNSError
 		if errors.As(inner, &dnsErr) {
 			return errors.New("subscription host could not be resolved")
-		}
-		var nested *url.Error
-		if errors.As(inner, &nested) {
-			// A malformed provider Location surfaces as a nested URL parse error.
-			return errors.New("subscription redirect was invalid")
 		}
 		var certErr *tls.CertificateVerificationError
 		if errors.As(inner, &certErr) {
@@ -109,6 +199,8 @@ func fetchError(err error) error {
 		}
 		text := inner.Error()
 		switch {
+		case strings.Contains(text, "failed to parse Location header"):
+			return errors.New("subscription redirect was invalid")
 		case strings.Contains(text, "stopped after"), strings.Contains(text, "redirect"):
 			return errors.New("subscription redirect failed")
 		case strings.Contains(text, "x509"), strings.Contains(text, "tls:"), strings.Contains(text, "certificate"):

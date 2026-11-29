@@ -9,47 +9,60 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/ordo-systems/keen-proxy/internal/model"
+	"github.com/ordo-systems/keen-proxy/internal/netfilter"
 	"github.com/sagernet/sing-box/adapter"
 	M "github.com/sagernet/sing/common/metadata"
-	"github.com/ordo-systems/keen-proxy/internal/model"
 )
 
-// A staged list fetched under an old source generation must never apply after
-// the feed URL or enabled state changed, and the change bumps the generation.
-func TestSourceGenerationInvalidatesStagedList(t *testing.T) {
-	d := New(Options{RuleSetDir: t.TempDir()})
-	cfg := stageConfig()
-	d.cfg = cfg
-	st := d.subStateLocked("feed")
-	st.generation = 3
-	st.pending = &pendingSubscriptionUpdate{servers: parseServers(t, linkA), since: time.Now(), reason: "periodic", revision: "r", generation: 2}
-	d.applyPendingLocked(context.Background(), "feed", false)
-	if st.pending != nil {
-		t.Fatal("a list from an old source generation must be discarded")
-	}
-	if d.cfg != cfg {
-		t.Error("discarded list changed the live config")
-	}
+func TestSourceChangeDiscardsInFlightFetch(t *testing.T) {
+	holdMemoryLimit(t)
+	started, resume := make(chan struct{}, 1), make(chan struct{}, 1)
+	feed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		started <- struct{}{}
+		<-resume
+		_, _ = w.Write([]byte(linkA))
+	}))
+	t.Cleanup(feed.Close)
+	defer close(resume)
 
-	next := cfg.Clone()
-	next.Subscriptions[0].URL = "https://new.example/sub"
-	d.syncSubGenerationsLocked(cfg, next)
-	if st.generation != 4 {
-		t.Fatalf("URL change must bump the generation: %d", st.generation)
+	d := newMemoryDaemon(t, filepath.Join(t.TempDir(), "config.yaml"), &gateRunner{})
+	t.Cleanup(d.shutdown)
+	cfg := quietConfig(t)
+	cfg.Subscriptions = []model.Subscription{{ID: "feed", Name: "Feed", URL: feed.URL}}
+	if err := d.Apply(t.Context(), cfg); err != nil {
+		t.Fatal(err)
 	}
-	disabled := next.Clone()
-	disabled.Subscriptions[0].Disabled = true
-	d.syncSubGenerationsLocked(next, disabled)
-	if st.generation != 5 {
-		t.Fatalf("enabled-state change must bump the generation: %d", st.generation)
+	result := make(chan error, 1)
+	go func() { result <- d.RefreshSubscription(t.Context(), "feed") }()
+	select {
+	case <-started:
+	case err := <-result:
+		t.Fatalf("fetch ended before contacting the provider: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("fetch did not contact the provider")
 	}
-	unchanged := disabled.Clone()
-	d.syncSubGenerationsLocked(disabled, unchanged)
-	if st.generation != 5 {
-		t.Error("an unrelated edit must not bump the generation")
+	// Change away and back: URL comparison alone would accept the old fetch.
+	for _, url := range []string{"https://new.example/sub", feed.URL} {
+		next := d.Config()
+		next.Subscriptions[0].URL = url
+		if err := d.Apply(t.Context(), next); err != nil {
+			t.Fatal(err)
+		}
+	}
+	resume <- struct{}{}
+	if err := <-result; !errors.Is(err, ErrStaleRevision) {
+		t.Fatalf("old source refresh must fail as stale: %v", err)
+	}
+	if cfg := d.Config(); len(cfg.SubscriptionMembers("feed")) != 0 {
+		t.Fatal("a fetch from a previous source generation installed members")
+	}
+	if st := d.subs["feed"]; st != nil {
+		t.Fatalf("an old response repopulated refresh state: %+v", st)
 	}
 }
 
@@ -66,7 +79,7 @@ func TestUnchangedFetchClearsSupersededPending(t *testing.T) {
 	cfg, _ = stageRefreshedConfig(cfg, "feed", parseServers(t, linkA, linkB))
 	d.cfg = cfg
 	st := d.subStateLocked("feed")
-	st.pending = &pendingSubscriptionUpdate{servers: parseServers(t, linkA), since: time.Now(), reason: "periodic", revision: "withdrawn", generation: st.generation}
+	st.pending = &pendingSubscriptionUpdate{servers: parseServers(t, linkA), since: time.Now(), reason: "periodic", revision: "withdrawn"}
 	if err := d.refreshSubscription(context.Background(), "feed", "periodic"); err != nil {
 		t.Fatal(err)
 	}
@@ -79,37 +92,32 @@ func TestUnchangedFetchClearsSupersededPending(t *testing.T) {
 // the current revision and legacy revision-less writes still apply.
 func TestStaleConfigRevisionRejected(t *testing.T) {
 	holdMemoryLimit(t)
-	dir := t.TempDir()
-	d := newMemoryDaemon(t, filepath.Join(dir, "config.yaml"), &gateRunner{})
-	t.Cleanup(func() { _ = d.eng.Close() })
+	d := newMemoryDaemon(t, filepath.Join(t.TempDir(), "config.yaml"), &gateRunner{})
+	t.Cleanup(d.shutdown)
 	cfg := quietConfig(t)
-	d.cfg = cfg
-	d.cfgRev = 7
-
-	stale := cfg.Clone()
-	stale.Revision = 6
-	if err := d.Apply(context.Background(), stale); !errors.Is(err, ErrStaleConfig) {
+	if err := d.Apply(t.Context(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	stale := d.Config()
+	stale.Revision += "-stale"
+	if err := d.Apply(t.Context(), stale); !errors.Is(err, ErrStaleConfig) {
 		t.Fatalf("stale draft must be a conflict, got %v", err)
 	}
-	if d.cfgRev != 7 {
-		t.Error("rejected draft bumped the revision")
+	if d.Config().Revision != cfg.Revision {
+		t.Error("rejected draft changed the revision")
 	}
 
-	current := cfg.Clone()
-	current.Revision = 7
-	if err := d.Apply(context.Background(), current); err != nil {
+	current := d.Config()
+	if err := d.Apply(t.Context(), current); err != nil {
 		t.Fatalf("current revision must apply: %v", err)
 	}
-	if d.cfgRev != 8 {
-		t.Fatalf("successful apply must bump the revision: %d", d.cfgRev)
-	}
-	if got := d.Config().Revision; got != 8 {
-		t.Fatalf("GET must stamp the current revision: %d", got)
+	if got := d.Config().Revision; got == "" || got == cfg.Revision || got != current.Revision {
+		t.Fatalf("GET and the committed PUT must share the new revision: %q", got)
 	}
 
-	legacy := cfg.Clone()
-	legacy.Revision = 0
-	if err := d.Apply(context.Background(), legacy); err != nil {
+	legacy := d.Config()
+	legacy.Revision = ""
+	if err := d.Apply(t.Context(), legacy); err != nil {
 		t.Fatalf("revision-less write must stay allowed: %v", err)
 	}
 }
@@ -118,32 +126,36 @@ func TestStaleConfigRevisionRejected(t *testing.T) {
 // unsaved, and is persisted by a later retry without another engine restart.
 func TestAppliedButUnsavedRetriesPersistence(t *testing.T) {
 	holdMemoryLimit(t)
-	dir := t.TempDir()
-	cfgPath := filepath.Join(dir, "config.yaml")
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
 	// Block the write: the config path is a directory.
-	if err := os.MkdirAll(cfgPath, 0o755); err != nil {
+	if err := os.Mkdir(cfgPath, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	d := newMemoryDaemon(t, cfgPath, &gateRunner{})
-	t.Cleanup(func() { _ = d.eng.Close() })
+	t.Cleanup(d.shutdown)
 	cfg := quietConfig(t)
 	cfg.Subscriptions = []model.Subscription{{ID: "feed", Name: "Feed", URL: "https://provider.example/sub", Mode: model.SubscriptionAuto}}
+	cfg, _ = stageRefreshedConfig(cfg, "feed", parseServers(t, linkB))
+	cfg.Revision = d.nextRevisionLocked()
 	d.cfg = cfg
-	next, changed := stageRefreshedConfig(cfg, "feed", parseServers(t, linkA, linkB))
-	if !changed {
-		t.Fatal("fixture must materialize members")
+	oldMember := cfg.SubscriptionMembers("feed")[0]
+	st := d.subStateLocked("feed")
+	st.pending = &pendingSubscriptionUpdate{servers: parseServers(t, linkA), reason: "manual", revision: "pending"}
+	stale := d.Config()
+	if err := d.ApplyPendingSubscription(t.Context(), "feed", "pending"); !errors.Is(err, errConfigNotSaved) {
+		t.Fatalf("YAML write failure must surface after committing the update: %v", err)
 	}
-	err := d.applySubscriptionConfigLocked(context.Background(), next, "feed", "periodic", nil)
-	if err == nil {
-		t.Fatal("YAML write failure must surface")
+	applied := d.Config()
+	if applied.Revision == "" || applied.Revision == stale.Revision || d.live.Load().Revision != applied.Revision {
+		t.Fatalf("the unsaved runtime configuration still carries the old revision: %q", applied.Revision)
 	}
-	if d.unsaved == nil {
-		t.Fatal("applied-but-unsaved state not tracked")
+	if st.pending != nil || st.lastUpdated.IsZero() || !d.retiredTags[oldMember] {
+		t.Fatal("the applied list was not recorded as live")
 	}
-	if d.cfg != next {
-		t.Fatal("the configuration must stay live despite the failed save")
+	if err := d.Apply(t.Context(), stale); !errors.Is(err, ErrStaleConfig) {
+		t.Fatalf("draft loaded before an unsaved rotation was accepted: %v", err)
 	}
-	if st := d.Status(context.Background()); !st.SavePending {
+	if st := d.Status(t.Context()); !st.SavePending {
 		t.Error("status must report the pending save")
 	}
 
@@ -152,17 +164,17 @@ func TestAppliedButUnsavedRetriesPersistence(t *testing.T) {
 		t.Fatal(err)
 	}
 	d.retryPersistLocked()
-	if d.unsaved != nil {
-		t.Fatal("successful retry must clear the unsaved state")
-	}
-	raw, err := os.ReadFile(cfgPath)
+	persisted, err := model.Load(cfgPath)
 	if err != nil {
-		t.Fatalf("retry did not persist the config: %v", err)
+		t.Fatalf("retry did not persist a valid config: %v", err)
 	}
-	if len(raw) == 0 {
-		t.Fatal("persisted config is empty")
+	if persisted.Revision != "" || len(persisted.Connections) != 1 || persisted.Connections[0].Link != linkA {
+		t.Fatalf("retry did not save just the new runtime list: %+v", persisted)
 	}
-	if st := d.Status(context.Background()); st.SavePending {
+	if d.Config().Revision != applied.Revision {
+		t.Fatal("writing an already live configuration changed its revision")
+	}
+	if st := d.Status(t.Context()); st.SavePending {
 		t.Error("status must clear the pending save after the retry")
 	}
 }
@@ -211,15 +223,26 @@ func TestRetireRemovedConnections(t *testing.T) {
 	if _, err := os.Stat(classFile); !os.IsNotExist(err) {
 		t.Error("retired class file not removed")
 	}
+
+	// Retirement must forget unused tags and keep class files of reintroduced
+	// connections, even if their old flow just closed.
+	d.trackRemovedConnectionsLocked(cfg, next)
+	if err := os.WriteFile(classFile, []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d.trackRemovedConnectionsLocked(next, &model.Config{Connections: []model.Connection{{ID: memberID}}})
+	d.retireRemovedLocked()
+	if len(d.retiredTags) != 0 {
+		t.Fatalf("retirement should be complete: %v", d.retiredTags)
+	}
+	if _, err := os.Stat(classFile); err != nil {
+		t.Errorf("retirement removed a reintroduced class: %v", err)
+	}
 }
 
-// Startup applies through applyLocked, which does not advance the revision;
-// the startup stamp must still issue a nonzero revision so the first panel
-// draft is not unconditional and cannot roll back a background rotation.
-func TestStartupIssuesNonzeroRevision(t *testing.T) {
-	holdMemoryLimit(t)
-	cfg := quietConfig(t)
-	d := newMemoryDaemon(t, writeSavedConfig(t, cfg), &gateRunner{})
+func startSubscriptionTestDaemon(t *testing.T, path string) *Daemon {
+	t.Helper()
+	d := newMemoryDaemon(t, path, &gateRunner{})
 	t.Cleanup(d.shutdown)
 	d.mu.Lock()
 	blocked, err := d.startLocked(t.Context(), d.applyLocked)
@@ -227,19 +250,32 @@ func TestStartupIssuesNonzeroRevision(t *testing.T) {
 	if err != nil || blocked != nil {
 		t.Fatalf("startup: blocked=%t err=%v", blocked != nil, err)
 	}
-	rev := d.Config().Revision
-	if rev == 0 {
-		t.Fatal("startup configuration must carry a nonzero revision")
-	}
-	// A draft created from this GET saves; a stale revision is rejected.
+	return d
+}
+
+func TestStartupIssuesDistinctRevisions(t *testing.T) {
+	holdMemoryLimit(t)
+	path := writeSavedConfig(t, quietConfig(t))
+	d := startSubscriptionTestDaemon(t, path)
 	stale := d.Config()
-	stale.Revision = rev + 99
-	if err := d.Apply(context.Background(), stale); !errors.Is(err, ErrStaleConfig) {
-		t.Fatalf("stale draft after startup must be rejected, got %v", err)
+	if stale.Revision == "" || d.live.Load().Revision != stale.Revision {
+		t.Fatal("startup must publish a stamped snapshot")
 	}
-	fresh := d.Config()
-	if err := d.Apply(context.Background(), fresh); err != nil {
-		t.Fatalf("draft from the startup GET must apply: %v", err)
+	changed := d.Config()
+	changed.API.NoTokenFrom = []string{"192.0.2.0/24"}
+	if err := d.Apply(t.Context(), changed); err != nil {
+		t.Fatal(err)
+	}
+	d.shutdown()
+	d = startSubscriptionTestDaemon(t, path)
+	if got := d.Config(); got.Revision == "" || got.Revision == stale.Revision || got.Revision == changed.Revision {
+		t.Fatalf("restart reused a previous runtime revision: %q", got.Revision)
+	}
+	if err := d.Apply(t.Context(), stale); !errors.Is(err, ErrStaleConfig) {
+		t.Fatalf("a draft from before the restart was accepted: %v", err)
+	}
+	if len(d.Config().API.NoTokenFrom) != 1 {
+		t.Fatal("the rejected draft overwrote the persisted configuration")
 	}
 }
 
@@ -327,5 +363,183 @@ func TestPruneClientClassFiles(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "dns-keep.json")); err != nil {
 		t.Error("dns rule-set files must not be touched")
+	}
+}
+
+func TestPendingRevisionChangesWithSourceAndRestaging(t *testing.T) {
+	holdMemoryLimit(t)
+	var body atomic.Pointer[string]
+	initial := linkA
+	body.Store(&initial)
+	old := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(*body.Load()))
+	}))
+	t.Cleanup(old.Close)
+	replacement := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(linkA))
+	}))
+	t.Cleanup(replacement.Close)
+
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.Mkdir(cfgPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	d := newMemoryDaemon(t, cfgPath, &gateRunner{})
+	t.Cleanup(d.shutdown)
+	cfg := quietConfig(t)
+	cfg.Subscriptions = []model.Subscription{{ID: "feed", Name: "Feed", URL: old.URL, Mode: model.SubscriptionAuto}}
+	d.cfg, _ = stageRefreshedConfig(cfg, "feed", parseServers(t, linkB))
+	client, inbound := net.Pipe()
+	defer client.Close()
+	meta := adapter.InboundContext{Destination: M.SocksaddrFrom(netip.MustParseAddr("198.51.100.7"), 443)}
+	flow := d.stats.RoutedConnection(t.Context(), inbound, meta, nil, tagOutbound{tag: model.TargetDirect})
+	defer flow.Close()
+
+	fetch := func() string {
+		t.Helper()
+		if err := d.RefreshSubscription(t.Context(), "feed"); err != nil {
+			t.Fatal(err)
+		}
+		st := d.subs["feed"]
+		if st.pending == nil {
+			return ""
+		}
+		return st.pending.revision
+	}
+	first := fetch()
+	if first == "" || fetch() != first {
+		t.Fatal("identical downloads should keep the still-pending token")
+	}
+	unchanged := linkB
+	body.Store(&unchanged)
+	if fetch() != "" {
+		t.Fatal("provider withdrawal did not clear the staged list")
+	}
+	body.Store(&initial)
+	second := fetch()
+	if second == "" || second == first {
+		t.Fatal("withdrawn and restaged content reused a token")
+	}
+	d.subs["feed"].nextRetry = time.Now().Add(time.Hour)
+	next := d.Config()
+	next.Subscriptions[0].URL = replacement.URL
+	if err := d.Apply(t.Context(), next); !errors.Is(err, errConfigNotSaved) {
+		t.Fatalf("bad path should leave the new source live but unsaved: %v", err)
+	}
+	if st := d.subs["feed"]; st != nil {
+		t.Fatalf("old source state retained after the live commit: %+v", st)
+	}
+	if members := d.Config().SubscriptionMembers("feed"); len(members) != 0 {
+		t.Fatalf("old members remain live under the new URL: %v", members)
+	}
+	d.subscriptionTick(t.Context())
+	pending := d.Status(t.Context()).Subscriptions["feed"].PendingRevision
+	if pending == "" || pending == second {
+		t.Fatalf("replacement source should stage a new token, got %q", pending)
+	}
+	if err := d.ApplyPendingSubscription(t.Context(), "feed", second); !errors.Is(err, ErrStaleRevision) {
+		t.Fatalf("old source token authorized the new source: %v", err)
+	}
+}
+
+func TestURLChangeFetchesAfterRestartWithoutAutoUpdate(t *testing.T) {
+	holdMemoryLimit(t)
+	feed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(linkB))
+	}))
+	t.Cleanup(feed.Close)
+	cfg := quietConfig(t)
+	cfg.Subscriptions = []model.Subscription{{ID: "feed", Name: "Feed", URL: "https://old.example/sub", Mode: model.SubscriptionManual}}
+	cfg, _ = stageRefreshedConfig(cfg, "feed", parseServers(t, linkA))
+	path := writeSavedConfig(t, cfg)
+	d := startSubscriptionTestDaemon(t, path)
+	next := d.Config()
+	next.Subscriptions[0].URL = feed.URL
+	if err := d.Apply(t.Context(), next); err != nil {
+		t.Fatal(err)
+	}
+	d.shutdown()
+	d = startSubscriptionTestDaemon(t, path)
+	before := d.Config()
+	if sub := before.SubscriptionByID("feed"); sub.URL != feed.URL || sub.AutoUpdate || !sub.SelectionRequired || sub.Selected != "" {
+		t.Fatalf("replacement source settings did not persist: %+v", sub)
+	}
+	if members := before.SubscriptionMembers("feed"); len(members) != 0 {
+		t.Fatalf("restart resurrected members from the old source: %v", members)
+	}
+	d.subscriptionTick(t.Context())
+	after := d.Config()
+	if len(after.Connections) != 1 || after.Connections[0].Link != linkB {
+		t.Fatalf("replacement source did not fetch without auto-update: %+v", after.Connections)
+	}
+	if got := d.Status(t.Context()).Subscriptions["feed"].Active; got != model.TargetBlock {
+		t.Fatalf("replacing the source silently released the manual pin: %q", got)
+	}
+}
+
+func TestManualRotationRequiresUnambiguousUnchangedProfile(t *testing.T) {
+	const rotated = "vless://99999999-8888-7777-6666-555555555555@a.example:443?security=tls#A2"
+	const another = "vless://aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee@a.example:443?security=tls#A3"
+	const otherTLS = "vless://99999999-8888-7777-6666-555555555555@a.example:443?security=tls&sni=other.example#A2"
+	for _, tt := range []struct {
+		name string
+		old  []string
+		next []string
+	}{
+		{"multiple old profiles", []string{linkA, rotated}, []string{another}},
+		{"multiple new profiles", []string{linkA}, []string{rotated, another}},
+		{"different TLS identity", []string{linkA}, []string{otherTLS}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg, _ := stageRefreshedConfig(stageConfig(), "feed", parseServers(t, tt.old...))
+			sub := cfg.SubscriptionByID("feed")
+			sub.Mode = model.SubscriptionManual
+			for i := range cfg.Connections {
+				if cn := &cfg.Connections[i]; cn.Link == linkA {
+					sub.Selected = cn.ID
+					cn.Disabled = true
+					break
+				}
+			}
+			next, changed := stageRefreshedConfig(cfg, "feed", parseServers(t, tt.next...))
+			if s := next.SubscriptionByID("feed"); !changed || s.Mode != model.SubscriptionManual || !s.SelectionRequired || s.Selected != "" {
+				t.Fatalf("non-unique or changed profile must not get the old pin: %+v", s)
+			}
+			for _, cn := range next.Connections {
+				if cn.Disabled {
+					t.Errorf("ambiguous rotation transferred disabled state to %q", cn.ID)
+				}
+			}
+		})
+	}
+}
+
+func TestIdenticalFetchHonorsApplyBackoff(t *testing.T) {
+	feed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(linkA))
+	}))
+	t.Cleanup(feed.Close)
+	d := New(Options{RuleSetDir: t.TempDir()})
+	cfg := stageConfig()
+	cfg.Subscriptions[0].URL = feed.URL
+	cfg.Intercept.Mode = model.InterceptTProxy
+	d.cfg = cfg
+	d.tproxyProbe = func(context.Context) netfilter.TProxyReadiness {
+		return netfilter.TProxyReadiness{State: netfilter.TProxyUnavailable}
+	}
+	if err := d.RefreshSubscription(t.Context(), "feed"); err == nil {
+		t.Fatal("fixture should fail the activation preflight")
+	}
+	st := d.subs["feed"]
+	retry := st.nextApplyRetry
+	pending := st.pending
+	if pending == nil || !time.Now().Before(retry) {
+		t.Fatal("transient failure must keep the staged list and set backoff")
+	}
+	if err := d.RefreshSubscription(t.Context(), "feed"); err != nil {
+		t.Fatalf("an identical re-fetch must not retry activation yet: %v", err)
+	}
+	if st.nextApplyRetry != retry || st.pending != pending || st.applyFailures != 1 {
+		t.Fatal("re-fetching identical content consumed an extra apply attempt")
 	}
 }

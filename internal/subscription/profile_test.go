@@ -34,10 +34,69 @@ func TestParseJSONOnlyUnsupportedFails(t *testing.T) {
 	}
 }
 
+func TestParseJSONRejectsShadowsocksPluginWithoutChangingOtherProfiles(t *testing.T) {
+	body := `[
+		{"type":"shadowsocks","server":"a.example","server_port":443,"plugin":"test-plugin","plugin_opts":"test-option"},
+		{"type":"shadowsocks","server":"b.example","server_port":443,"plugin_opts":"test-option"},
+		{"type":"shadowsocks","server":"c.example","server_port":443,"method":"aes-128-gcm","password":"test"}
+	]`
+	servers, err := Parse([]byte(body))
+	if err != nil || len(servers) != 1 || servers[0].Outbound["server"] != "c.example" {
+		t.Fatalf("only the plain Shadowsocks profile should survive: %d profiles, %v", len(servers), err)
+	}
+}
+
+func TestParseJSONRejectsOversizedProfileWithoutReturningPartialList(t *testing.T) {
+	body := `[{"type":"trojan","server":"a.example","server_port":443,"password":"test"},` +
+		`{"unused":"` + strings.Repeat("x", maxJSONEntryBytes) + `"}]`
+	if servers, err := Parse([]byte(body)); err == nil || len(servers) > 0 {
+		t.Fatalf("oversized profile must reject the entire feed: %d profiles, %v", len(servers), err)
+	}
+}
+
+func TestParseJSONRejectsUnsafeXHTTPAllocationRanges(t *testing.T) {
+	const profile = `{"type":"vless","tag":"xhttp","server":"a.example","server_port":443,"uuid":"11111111-2222-3333-4444-555555555555","transport":{"type":"xhttp"`
+	const fallback = `{"type":"trojan","tag":"other","server":"b.example","server_port":443,"password":"test"}`
+	for _, tt := range []struct {
+		name, fields string
+	}{
+		{"padding upper endpoint", `"x_padding_bytes":"100-4097"`},
+		{"padding reversed endpoint", `"x_padding_bytes":"4097-100"`},
+		{"negative padding", `"x_padding_bytes":"0--1"`},
+		{"overflowing padding", `"x_padding_bytes":"18446744073709551616"`},
+		{"session scalar", `"session_table":"hex","session_length":"257"`},
+		{"session floor", `"session_table":"hex","session_length":"0-32"`},
+		{"post buffer", `"sc_max_each_post_bytes":"1048577"`},
+		{"malformed range", `"x_padding_bytes":"100-"`},
+		{"non-string range", `"session_table":"hex","session_length":[16,32]`},
+		{"numeric range", `"x_padding_bytes":100`},
+		{"overflowing numeric range", `"x_padding_bytes":1e400`},
+		{"null range", `"x_padding_bytes":null`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			servers, err := Parse([]byte("[" + profile + "," + tt.fields + "}}," + fallback + "]"))
+			if err != nil || len(servers) != 1 || servers[0].Name != "other" {
+				t.Fatalf("expected only the unrelated profile, got %v, %v", servers, err)
+			}
+		})
+	}
+
+	body := "[" + profile + `,"x_padding_bytes":"4096 - 0","session_table":"hex","session_length":"16-256","sc_max_each_post_bytes":"1048576"}}]`
+	servers, err := Parse([]byte(body))
+	if err != nil || len(servers) != 1 {
+		t.Fatalf("expected the bounded profile, got %v, %v", servers, err)
+	}
+	transport, _ := servers[0].Outbound["transport"].(map[string]any)
+	if transport["x_padding_bytes"] != "4096 - 0" || transport["session_length"] != "16-256" || transport["sc_max_each_post_bytes"] != "1048576" {
+		t.Fatalf("safe ranges changed: %v", transport)
+	}
+}
+
 func TestParseJSONStripsUnlistedFields(t *testing.T) {
 	body := `{"outbounds":[
 		{"type":"vless","tag":"n","server":"a.example","server_port":443,"uuid":"11111111-2222-3333-4444-555555555555",
-		 "executable_path":"/tmp/evil","detour":"elsewhere","tls":{"enabled":true,"server_name":"a.example","key_log":"/tmp/keys"}}
+		 "executable_path":"/tmp/evil","detour":"elsewhere","tls":{"enabled":true,"server_name":"a.example","key_log":"/tmp/keys",
+		 "certificate_path":"/tmp/ca","client_certificate_path":"/tmp/cert","client_key_path":"/tmp/key","certificate_provider":"external"}}
 	]}`
 	servers, err := Parse([]byte(body))
 	if err != nil {
@@ -53,11 +112,28 @@ func TestParseJSONStripsUnlistedFields(t *testing.T) {
 	if tls == nil {
 		t.Fatal("tls lost")
 	}
-	if _, ok := tls["key_log"]; ok {
-		t.Error("unlisted tls field must be stripped")
+	for _, key := range []string{"key_log", "certificate_path", "client_certificate_path", "client_key_path", "certificate_provider"} {
+		if _, ok := tls[key]; ok {
+			t.Errorf("unlisted TLS field %q must be stripped", key)
+		}
 	}
 	if tls["server_name"] != "a.example" {
 		t.Errorf("listed tls field lost: %v", tls)
+	}
+}
+
+func TestParseJSONRejectsMalformedNestedTLS(t *testing.T) {
+	for _, field := range []string{"utls", "reality", "ech"} {
+		t.Run(field, func(t *testing.T) {
+			body := `{"outbounds":[
+				{"type":"trojan","tag":"bad","server":"a.example","server_port":443,"password":"pw","tls":{"enabled":true,"` + field + `":true}},
+				{"type":"trojan","tag":"good","server":"b.example","server_port":443,"password":"pw"}
+			]}`
+			servers, err := Parse([]byte(body))
+			if err != nil || len(servers) != 1 || servers[0].Outbound["server"] != "b.example" {
+				t.Fatalf("want only the well-formed server, got %v, %v", servers, err)
+			}
+		})
 	}
 }
 
@@ -155,4 +231,3 @@ func TestParseJSONCapsServers(t *testing.T) {
 		t.Fatalf("server cap not applied during parse: %d", len(servers))
 	}
 }
-

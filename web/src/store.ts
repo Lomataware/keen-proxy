@@ -18,6 +18,8 @@ const state = reactive({
 let statusRequest = 0
 let statusSettled = 0
 let devicesRequest = 0
+let pendingConfig: Promise<void> | undefined
+let configGeneration = 0
 let pendingApply: Promise<void> | undefined
 let draftSession = 0
 
@@ -82,6 +84,68 @@ export function normalize(c: Config): Config {
   return c
 }
 
+// Serialize config reads because opaque revisions can establish equality, not
+// order. Polls share outstanding work; an explicit load gets a fresh read.
+function readConfig(load: boolean): Promise<void> {
+  if (!load && pendingConfig) return pendingConfig
+  const sessionAtRead = draftSession
+  const generation = configGeneration
+  const current = () => sessionAtRead === draftSession && generation === configGeneration
+  const read = async () => {
+    if (!current()) return
+    let result: Config
+    try {
+      result = await api.config()
+    } catch (e) {
+      if (current()) throw e
+      return
+    }
+    if (!current()) return
+    if (!load && result.revision !== undefined && result.revision === store.applied.value?.revision) return
+    const cfg = normalize(result)
+    const saved = JSON.stringify(cfg)
+    if (!load && saved === state.saved) return
+    // A dirty draft keeps its own base: only a successful Apply can rebase it.
+    if (!store.dirty.value) state.config = cfg
+    state.saved = saved
+    if (load) {
+      state.error = ''
+      authed.value = true
+      void store.refreshStatus().catch(() => {}) // refreshStatus exposes the warning.
+      void store.refreshDevices().catch(() => {})
+    }
+  }
+  // Do not sample config while a PUT is in flight. Its reply describes that
+  // particular commit, not necessarily the latest config a GET can observe.
+  const after = pendingConfig ?? pendingApply
+  const pending = (after ? after.then(read, read) : read()).finally(() => {
+    if (pendingConfig === pending) pendingConfig = undefined
+  })
+  return pendingConfig = pending
+}
+
+// Keep the canonical fields unless the user edited them after send. If both
+// sides changed a field differently, leave the whole draft on its old token.
+function rebaseDraft(draft: Config, sent: Config, canonical: Config) {
+  const keys = new Set([...Object.keys(sent), ...Object.keys(canonical)] as (keyof Config)[])
+  const adopt: (keyof Config)[] = []
+  for (const key of keys) {
+    if (key === 'revision') continue
+    const base = JSON.stringify(sent[key])
+    const saved = JSON.stringify(canonical[key])
+    if (saved === base) continue
+    const edited = JSON.stringify(draft[key])
+    if (edited === base) adopt.push(key)
+    else if (edited !== saved) return
+  }
+  for (const key of adopt) {
+    if (Object.hasOwn(canonical, key)) Reflect.set(draft, key, canonical[key])
+    else Reflect.deleteProperty(draft, key)
+  }
+  if (canonical.revision === undefined) delete draft.revision
+  else draft.revision = canonical.revision
+}
+
 // Owns the editable draft, last saved snapshot, and daemon status.
 export const store = {
   state,
@@ -90,27 +154,34 @@ export const store = {
   invalidDNSUpstreams,
 
   // Replace only the draft; the saved snapshot remains the dirty-state baseline.
-  setDraft(c:Config){state.config=normalize(c);state.error=''},
-
-  // Explicit logout discards the draft and invalidates pending configuration replies.
-  resetDraft() {
-    draftSession++
-    state.config = null
-    state.saved = ''
+  setDraft(c: Config) {
+    if (state.applying) return
+    // Backup previews may omit the runtime token; staging one is still an edit
+    // to the current draft, not permission to overwrite a newer saved config.
+    const revision = state.config?.revision
+    if (revision !== undefined) c.revision = revision
+    state.config = normalize(c)
     state.error = ''
   },
 
-  async load() {
-    const sessionAtLoad = draftSession
-    const cfg = normalize(await api.config())
-    if (sessionAtLoad !== draftSession) return
-    // A session renewal can follow a successful Apply with newer edits in memory.
-    if (!this.dirty.value) state.config = cfg
-    state.saved = JSON.stringify(cfg)
+  // Explicit logout clears private snapshots and invalidates their pending replies.
+  resetDraft() {
+    draftSession++
+    pendingConfig = undefined
+    pendingApply = undefined
+    devicesRequest++
+    statusSettled = ++statusRequest
+    state.applying = false
+    state.config = null
+    state.saved = ''
     state.error = ''
-    authed.value = true
-    void this.refreshStatus().catch(() => {}) // refreshStatus exposes the warning.
-    void this.refreshDevices().catch(() => {})
+    state.status = null
+    state.statusError = ''
+    state.devices = []
+  },
+
+  load() {
+    return readConfig(true)
   },
 
   async loadSession(open = false) {
@@ -148,17 +219,9 @@ export const store = {
     state.devices = devices
   },
 
-  // Pull a committed configuration change (for example a background feed
-  // materialization) into the panel. A clean draft adopts the new state; a
-  // dirty draft keeps its edits and its original base revision, so a later
-  // save is still rejected as stale rather than rolling the change back.
-  async syncConfig() {
-    const cfg = normalize(await api.config())
-    const savedRev = state.saved ? (JSON.parse(state.saved) as Config).revision : undefined
-    if (cfg.revision === savedRev) return
-    const wasDirty = this.dirty.value
-    state.saved = JSON.stringify(cfg)
-    if (!wasDirty) state.config = cfg
+  // Pull background commits (for example feed materialization) into the panel.
+  syncConfig() {
+    return readConfig(false)
   },
 
   // Advance the saved baseline on success, without overwriting edits made after send.
@@ -167,14 +230,18 @@ export const store = {
     if (!state.config || state.applying) return Promise.resolve()
     if (invalidDNSUpstreams.value) return Promise.reject(new Error(t('settings.dnsUpstreamsRequired')))
     const sent = JSON.stringify(state.config)
+    const snapshot = JSON.parse(sent) as Config
     const sentClients = state.config.clients ? [...state.config.clients] : []
     // Compare ingress with the pre-Apply baseline, not with newer draft edits.
     const previousLAN = state.saved ? (JSON.parse(state.saved) as Config).lan : undefined
     const sessionAtApply = draftSession
+    // A read started before this write cannot establish a post-Apply baseline.
+    configGeneration++
+    pendingConfig = undefined
     state.applying = true
     state.error = ''
     // Send the same snapshot we use to check for edits when the response arrives.
-    pendingApply = api.saveConfig(JSON.parse(sent) as Config).then((result) => {
+    pendingApply = api.saveConfig(snapshot).then((result) => {
       if (sessionAtApply !== draftSession) return
       const cfg = normalize(result)
       const unchanged = JSON.stringify(state.config) === sent
@@ -182,11 +249,7 @@ export const store = {
       if (unchanged) {
         state.config = cfg
       } else if (state.config) {
-        // Edits made after send are the operator's own on top of the snapshot
-        // we just saved: rebase their revision so the next Apply is not stale.
-        // A background rotation seen by polling keeps the draft's old revision
-        // and is rejected with 409 instead of restoring old credentials.
-        state.config.revision = cfg.revision
+        rebaseDraft(state.config, snapshot, cfg)
       }
       // Rows included in this successful save are configured devices now.
       for (const client of sentClients) markConfiguredClient(client)
@@ -200,6 +263,7 @@ export const store = {
       }
       throw e
     }).finally(() => {
+      if (sessionAtApply !== draftSession) return
       pendingApply = undefined
       state.applying = false
     })
@@ -208,6 +272,7 @@ export const store = {
 
   // Restore a fresh copy of the last saved configuration.
   discard() {
+    if (state.applying) return
     if (state.saved) state.config = JSON.parse(state.saved)
     state.error = ''
   },

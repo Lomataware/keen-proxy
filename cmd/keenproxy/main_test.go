@@ -81,6 +81,35 @@ func TestStartupStateRequiresAnActiveDaemonOrAPIBindWhenParked(t *testing.T) {
 	}
 }
 
+func TestNewAPITokenIsNotLogged(t *testing.T) {
+	occupied, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer occupied.Close()
+	cfg := &model.Config{}
+	cfg.API.Listen = occupied.Addr().String()
+	cfg.API.TokenFile = filepath.Join(t.TempDir(), "token")
+	var logs strings.Builder
+	log := slog.New(slog.NewTextHandler(&logs, nil))
+	// Token creation runs before bind. A held port exercises that branch
+	// without starting an HTTP server.
+	if err := serveAPI(t.Context(), cfg, api.NewDemo(cfg), nil, log, nil); err == nil {
+		t.Fatal("occupied API listener unexpectedly started")
+	}
+	raw, err := os.ReadFile(cfg.API.TokenFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := strings.TrimSpace(string(raw))
+	if token == "" || !strings.Contains(logs.String(), "login token created") {
+		t.Fatal("token creation did not complete")
+	}
+	if strings.Contains(logs.String(), token) {
+		t.Fatal("login token was logged")
+	}
+}
+
 func TestDryRunPropagatesProtectedPrefixes(t *testing.T) {
 	dir := t.TempDir()
 	configPath := filepath.Join(dir, "config.yaml")

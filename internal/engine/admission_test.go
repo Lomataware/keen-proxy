@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"testing"
 	"time"
 )
@@ -25,7 +26,7 @@ func redirectConfig(port int, extra string) []byte {
 		"log":{"disabled":true},
 		"inbounds":[{"type":"redirect","tag":"tcp-in","listen":"127.0.0.1","listen_port":%d}],
 		"outbounds":[{"type":"direct","tag":"direct"}],
-		"route":{"final":"direct"}%s
+		"route":{"rules":[{"action":"reject"}],"final":"direct"}%s
 	}`, port, extra))
 }
 
@@ -38,10 +39,9 @@ func dialOK(addr string) bool {
 	return true
 }
 
-// The final idle check runs after the old core stops admitting new flows, so
-// a connection arriving during the swap cannot be torn down by it: it is
-// refused while admission is paused and accepted again once the swap lands.
-func TestGatedSwapPausesAdmissionBeforeFinalCheck(t *testing.T) {
+// Parking Accept leaves the socket bound until the replacement takes over.
+// The OS can complete handshakes without handing traffic to the old core.
+func TestGatedSwapKeepsTCPBoundDuringFinalCheck(t *testing.T) {
 	port := freePort(t)
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
 	e := &Engine{}
@@ -52,10 +52,13 @@ func TestGatedSwapPausesAdmissionBeforeFinalCheck(t *testing.T) {
 	if !dialOK(addr) {
 		t.Fatal("initial inbound is not accepting")
 	}
+	checks := 0
 	var dialDuringFinalCheck bool
 	gate := func() bool {
-		// The pre-check runs before the pause; the final check runs after it.
-		dialDuringFinalCheck = dialOK(addr)
+		checks++
+		if checks == 2 {
+			dialDuringFinalCheck = dialOK(addr)
+		}
 		return true
 	}
 	restarted, err := e.ApplyCtx(WithRestartGate(context.Background(), gate), redirectConfig(port, `,"dns":{"servers":[{"type":"local","tag":"d"}]}`))
@@ -65,8 +68,8 @@ func TestGatedSwapPausesAdmissionBeforeFinalCheck(t *testing.T) {
 	if !restarted {
 		t.Fatal("changed configuration must restart the core")
 	}
-	if dialDuringFinalCheck {
-		t.Error("admission must be paused while the final idle check runs")
+	if checks != 2 || !dialDuringFinalCheck {
+		t.Errorf("TCP socket must remain bound through the final idle check, got %d checks", checks)
 	}
 	if !dialOK(addr) {
 		t.Error("the replacement instance must admit traffic after the swap")
@@ -83,25 +86,37 @@ func TestGatedSwapDeferralResumesAdmission(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer e.Close()
+	socket := e.inbound.listeners[0].tcp
 	calls := 0
-	var dialDuringPause bool
+	var queued net.Conn
+	var dialErr error
 	gate := func() bool {
 		calls++
 		if calls == 1 {
 			return true // idle snapshot passes; the swap proceeds to the pause
 		}
-		dialDuringPause = dialOK(addr)
+		queued, dialErr = net.DialTimeout("tcp", addr, 500*time.Millisecond)
 		return false // live traffic appeared; defer
 	}
 	_, err := e.ApplyCtx(WithRestartGate(context.Background(), gate), redirectConfig(port, `,"dns":{"servers":[{"type":"local","tag":"d"}]}`))
+	if queued != nil {
+		defer queued.Close()
+	}
 	if !errors.Is(err, ErrRestartDeferred) {
 		t.Fatalf("want ErrRestartDeferred, got %v", err)
 	}
-	if dialDuringPause {
-		t.Error("admission must be paused during the drain and final check")
+	if calls != 2 || dialErr != nil {
+		t.Fatalf("client could not queue on the paused TCP socket: %v (%d checks)", dialErr, calls)
 	}
-	if !dialOK(addr) {
-		t.Error("the old core must resume admission after a deferral")
+	if e.inbound.listeners[0].tcp != socket {
+		t.Fatal("deferral replaced the TCP listener instead of resuming it")
+	}
+	if err := queued.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var response [1]byte
+	if _, err := queued.Read(response[:]); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Errorf("queued client did not reach the old core's reject route: %v", err)
 	}
 }
 

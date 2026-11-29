@@ -15,11 +15,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sagernet/sing-box/adapter"
-	M "github.com/sagernet/sing/common/metadata"
 	"github.com/ordo-systems/keen-proxy/internal/compile"
 	"github.com/ordo-systems/keen-proxy/internal/model"
 	"github.com/ordo-systems/keen-proxy/internal/subscription"
+	"github.com/sagernet/sing-box/adapter"
+	M "github.com/sagernet/sing/common/metadata"
 )
 
 type tagOutbound struct {
@@ -35,8 +35,8 @@ func TestPickSubscriptionManual(t *testing.T) {
 		t.Errorf("manual must honor selected: %s", got)
 	}
 	sc.Selected = "gone"
-	if got := pickSubscription(sc, "feed-a", map[string]*health{}, time.Now(), time.Minute); got != "feed-a" {
-		t.Errorf("missing selection falls back to first member: %s", got)
+	if got := pickSubscription(sc, "feed-a", map[string]*health{}, time.Now(), time.Minute); got != model.TargetBlock {
+		t.Errorf("missing manual selection must block: %s", got)
 	}
 }
 
@@ -205,13 +205,24 @@ func TestStageRefreshedConfigRemapsManualSelection(t *testing.T) {
 			t.Error("remapped selection points at the wrong server")
 		}
 	}
-	// Endpoint removed entirely: fall back to auto rather than an invalid config.
+	// Losing the pin must not authorize automatic routing, even after restart.
 	dropped, _ := stageRefreshedConfig(refreshed, "feed", parseServers(t, linkB))
-	if dropped.Subscriptions[0].Mode != model.SubscriptionAuto || dropped.Subscriptions[0].Selected != "" {
-		t.Fatalf("lost endpoint must switch to auto: %+v", dropped.Subscriptions[0])
+	raw, err := dropped.Marshal()
+	if err != nil {
+		t.Fatal(err)
 	}
-	if err := dropped.Validate(); err != nil {
-		t.Fatalf("fallback config invalid: %v", err)
+	reloaded, err := model.Parse(raw)
+	if err != nil {
+		t.Fatalf("lost pin must survive a restart: %v", err)
+	}
+	// Even if the formerly selected server returns, only the operator can
+	// release a lost selection.
+	returned, _ := stageRefreshedConfig(reloaded, "feed", parseServers(t, rotated, linkB))
+	for _, cfg := range []*model.Config{dropped, reloaded, returned} {
+		s := cfg.Subscriptions[0]
+		if s.Mode != model.SubscriptionManual || s.Selected != "" || !s.SelectionRequired {
+			t.Fatalf("lost pin must require explicit selection: %+v", s)
+		}
 	}
 }
 
@@ -409,9 +420,9 @@ func TestApplyPendingSubscription(t *testing.T) {
 	// invalid feed cannot block future fetches; the live config stays untouched.
 	st := d.subStateLocked("feed")
 	st.pending = &pendingSubscriptionUpdate{
-		servers: []subscription.Server{{Name: "st", Outbound: map[string]any{"type": "shadowtls", "server": "st.example", "server_port": 443, "version": 3, "password": "pw"}}},
-		since:   time.Now(),
-		reason:  "manual",
+		servers:  []subscription.Server{{Name: "st", Outbound: map[string]any{"type": "shadowtls", "server": "st.example", "server_port": 443, "version": 3, "password": "pw"}}},
+		since:    time.Now(),
+		reason:   "manual",
 		revision: "rev-invalid",
 	}
 	if err := d.ApplyPendingSubscription(ctx, "feed", "rev-other"); !errors.Is(err, ErrStaleRevision) {
@@ -495,7 +506,7 @@ func TestInvalidRevisionRecoveryViaTick(t *testing.T) {
 
 	dir := t.TempDir()
 	d := newMemoryDaemon(t, filepath.Join(dir, "config.yaml"), &gateRunner{})
-	t.Cleanup(func() { _ = d.eng.Close() })
+	t.Cleanup(d.shutdown)
 	cfg := quietConfig(t)
 	cfg.Subscriptions = []model.Subscription{{ID: "feed", Name: "Feed", URL: feed.URL, Mode: model.SubscriptionAuto, AutoUpdate: true, RefreshInterval: 600}}
 	cfg.DNS.Route = "connection"

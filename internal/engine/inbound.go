@@ -2,10 +2,10 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/netip"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -23,104 +23,67 @@ import (
 	"github.com/sagernet/sing/service"
 )
 
-// The interception inbounds below adapt sing-box's redirect and tproxy
-// protocols (sing-box, GPLv3, same license as KeenProxy) with one addition:
-// their listeners belong to an inboundState the engine can pause and resume.
-// sing-box closes listeners only through its instance scope and cannot
-// restart them, so a gated core swap could not stop new admissions before the
-// final idle check without owning the listeners itself.
-
+// The interception inbounds below adapt sing-box's GPLv3 redirect and tproxy
+// protocols. Their listeners can pause new admissions without tearing down
+// established flows or UDP NAT state.
 type inboundStateKey struct{}
-type admissionBarrierKey struct{}
 
-// admissionBarrier counts flows accepted by an instance but not yet registered
-// with the connection tracker. A gated swap drains them after pausing
-// admission so the final idle check sees every admitted flow.
-type admissionBarrier struct {
-	pending atomic.Int64
-}
-
-func (b *admissionBarrier) admitted() { b.pending.Add(1) }
-
-// registered saturates at zero: flows that never reach the tracker (rejected
-// by a rule, or admitted through an unwrapped inbound) must not drive it
-// negative, and the drain falls back to its timeout for them.
-func (b *admissionBarrier) registered() {
-	for {
-		n := b.pending.Load()
-		if n <= 0 || b.pending.CompareAndSwap(n, n-1) {
-			return
-		}
-	}
-}
-
-func (b *admissionBarrier) drained(ctx context.Context, timeout time.Duration) bool {
-	deadline := time.Now().Add(timeout)
-	for b.pending.Load() > 0 {
-		if time.Now().After(deadline) || ctx.Err() != nil {
-			return false
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	return true
-}
-
-// inboundState owns one instance's listeners. A held state starts instances
-// without admitting traffic; resume opens admission after selections are
-// seeded, and pause stops new admissions while established flows keep running.
+// The engine serializes the listener lifecycle, including scope cleanup.
 type inboundState struct {
-	mu        sync.Mutex
 	held      bool
-	listeners []*listener.Listener
+	barrier   *admissionBarrier
+	listeners []*gatedListener
 }
 
-func (s *inboundState) add(l *listener.Listener) {
-	s.mu.Lock()
-	s.listeners = append(s.listeners, l)
-	s.mu.Unlock()
+func newInboundState(held bool) *inboundState {
+	return &inboundState{held: held, barrier: &admissionBarrier{udpHeld: held}}
 }
 
-func (s *inboundState) isHeld() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.held
-}
-
-func (s *inboundState) pause() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.held = true
-	for _, l := range s.listeners {
-		l.Close()
+func (s *inboundState) start(l *gatedListener, scope *adapter.Scope) error {
+	if !s.held {
+		if err := l.start(); err != nil {
+			return err
+		}
 	}
+	s.listeners = append(s.listeners, l)
+	scope.Add(l.close)
+	return nil
 }
 
-func (s *inboundState) resume() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.held = false
+func (s *inboundState) pause() error {
+	s.held = true
+	// Existing NAT mappings keep receiving UDP; only Prepare for a new
+	// mapping is held. Park TCP accept loops before inspecting pending flows.
+	s.barrier.holdUDP(true)
 	for _, l := range s.listeners {
-		if err := l.Start(); err != nil {
+		if err := l.accept.pause(); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// drainTracker accounts admitted flows the moment routing registers them.
-type drainTracker struct {
-	adapter.ConnectionTracker
-	barrier *admissionBarrier
+// activate starts a replacement's listeners. Resuming the old instance
+// instead unparks its accept loops, with no new bind.
+func (s *inboundState) activate() error {
+	for _, l := range s.listeners {
+		if err := l.start(); err != nil {
+			return err
+		}
+	}
+	return s.resume()
 }
 
-func (t *drainTracker) RoutedConnection(ctx context.Context, conn net.Conn, m adapter.InboundContext, rule adapter.Rule, out adapter.Outbound) net.Conn {
-	t.barrier.registered()
-	return t.ConnectionTracker.RoutedConnection(ctx, conn, m, rule, out)
-}
-
-func (t *drainTracker) RoutedPacketConnection(ctx context.Context, conn N.PacketConn, m adapter.InboundContext, rule adapter.Rule, out adapter.Outbound) N.PacketConn {
-	t.barrier.registered()
-	return t.ConnectionTracker.RoutedPacketConnection(ctx, conn, m, rule, out)
+func (s *inboundState) resume() error {
+	var err error
+	for _, l := range s.listeners {
+		if resumeErr := l.accept.unpause(); resumeErr != nil {
+			err = errors.Join(err, resumeErr)
+		}
+	}
+	s.held = false
+	s.barrier.holdUDP(false)
+	return err
 }
 
 func registerGatedInbounds(registry *inbound.Registry) {
@@ -128,16 +91,12 @@ func registerGatedInbounds(registry *inbound.Registry) {
 	inbound.Register[option.TProxyInboundOptions](registry, C.TypeTProxy, newGatedTProxy)
 }
 
-func gatedState(ctx context.Context) (*inboundState, *admissionBarrier) {
+func gatedState(ctx context.Context) *inboundState {
 	state, _ := ctx.Value(inboundStateKey{}).(*inboundState)
-	barrier, _ := ctx.Value(admissionBarrierKey{}).(*admissionBarrier)
 	if state == nil {
-		state = &inboundState{}
+		return newInboundState(false)
 	}
-	if barrier == nil {
-		barrier = &admissionBarrier{}
-	}
-	return state, barrier
+	return state
 }
 
 // gatedRedirect intercepts TCP like sing-box's redirect inbound.
@@ -145,27 +104,28 @@ type gatedRedirect struct {
 	inbound.Adapter
 	router   adapter.Router
 	logger   log.ContextLogger
-	listener *listener.Listener
+	listener gatedListener
 	state    *inboundState
-	barrier  *admissionBarrier
 }
 
 func newGatedRedirect(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.RedirectInboundOptions) (adapter.Inbound, error) {
-	state, barrier := gatedState(ctx)
+	state := gatedState(ctx)
 	g := &gatedRedirect{
 		Adapter: inbound.NewAdapter(C.TypeRedirect, tag),
 		router:  router,
 		logger:  logger,
 		state:   state,
-		barrier: barrier,
 	}
-	g.listener = listener.New(listener.Options{
-		Context:           ctx,
-		Logger:            logger,
-		Network:           []string{N.NetworkTCP},
-		Listen:            options.ListenOptions,
-		ConnectionHandler: g,
-	})
+	g.listener = gatedListener{
+		options: listener.Options{
+			Context:           ctx,
+			Logger:            logger,
+			Network:           []string{N.NetworkTCP},
+			Listen:            options.ListenOptions,
+			ConnectionHandler: g,
+		},
+		barrier: state.barrier,
+	}
 	return g, nil
 }
 
@@ -173,22 +133,16 @@ func (g *gatedRedirect) Start(stage adapter.StartStage, scope *adapter.Scope) er
 	if stage != adapter.StartStateStart {
 		return nil
 	}
-	g.state.add(g.listener)
-	if !g.state.isHeld() {
-		if err := g.listener.Start(); err != nil {
-			return err
-		}
-	}
-	scope.Add(g.listener.Close)
-	return nil
+	return g.state.start(&g.listener, scope)
 }
 
 func (g *gatedRedirect) NewConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
-	g.barrier.admitted()
 	destination, err := control.GetOriginalDestination(conn)
 	if err != nil {
-		g.barrier.registered()
 		conn.Close()
+		if onClose != nil {
+			onClose(err)
+		}
 		g.logger.ErrorContext(ctx, "process connection from ", conn.RemoteAddr(), ": get redirect destination: ", err)
 		return
 	}
@@ -201,52 +155,53 @@ func (g *gatedRedirect) NewConnection(ctx context.Context, conn net.Conn, metada
 }
 
 // gatedTProxy intercepts UDP (and optionally TCP) like sing-box's tproxy
-// inbound. Pausing closes only the listener: established UDP NAT mappings and
-// their write-back sockets keep serving live flows.
+// inbound. UDP's native NAT mapping and write-back sockets survive a pause.
 type gatedTProxy struct {
 	inbound.Adapter
-	ctx      context.Context
-	router   adapter.Router
-	logger   log.ContextLogger
-	listener *listener.Listener
-	udpNat   *tun.UDPNat
-	state    *inboundState
-	barrier  *admissionBarrier
+	ctx        context.Context
+	router     adapter.Router
+	logger     log.ContextLogger
+	listener   gatedListener
+	udpNat     *tun.UDPNat
+	udpTimeout time.Duration
+	state      *inboundState
 }
 
 func newGatedTProxy(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.TProxyInboundOptions) (adapter.Inbound, error) {
-	state, barrier := gatedState(ctx)
+	state := gatedState(ctx)
 	t := &gatedTProxy{
 		Adapter: inbound.NewAdapter(C.TypeTProxy, tag),
 		ctx:     ctx,
 		router:  router,
 		logger:  logger,
 		state:   state,
-		barrier: barrier,
 	}
-	udpTimeout := time.Duration(options.UDPTimeout)
-	if udpTimeout == 0 {
-		udpTimeout = C.UDPTimeout
+	t.udpTimeout = time.Duration(options.UDPTimeout)
+	if t.udpTimeout == 0 {
+		t.udpTimeout = C.UDPTimeout
 	}
 	networkManager := service.FromContext[adapter.NetworkManager](ctx)
 	t.udpNat = tun.NewUDPNat(tun.UDPNatOptions{
 		Handler:         t,
 		Prepare:         t.preparePacketConnection,
-		Timeout:         udpTimeout,
+		Timeout:         t.udpTimeout,
 		Mapping:         tun.NATMapping(options.UDPMapping),
 		Filtering:       tun.NATFiltering(options.UDPFiltering),
 		MaxSize:         options.UDPNATMax,
 		InterfaceFinder: networkManager.InterfaceFinder(),
 	})
-	t.listener = listener.New(listener.Options{
-		Context:          ctx,
-		Logger:           logger,
-		Network:          options.Network.Build(),
-		Listen:           options.ListenOptions,
-		ConnectionHandler: t,
-		OOBPacketHandler: t,
-		TProxy:           true,
-	})
+	t.listener = gatedListener{
+		options: listener.Options{
+			Context:           ctx,
+			Logger:            logger,
+			Network:           options.Network.Build(),
+			Listen:            options.ListenOptions,
+			ConnectionHandler: t,
+			TProxy:            true,
+		},
+		barrier: state.barrier,
+		packet:  t.newPacket,
+	}
 	return t, nil
 }
 
@@ -258,14 +213,7 @@ func (t *gatedTProxy) Start(stage adapter.StartStage, scope *adapter.Scope) erro
 		return err
 	}
 	scope.Add(t.udpNat.Close)
-	t.state.add(t.listener)
-	if !t.state.isHeld() {
-		if err := t.listener.Start(); err != nil {
-			return err
-		}
-	}
-	scope.Add(t.listener.Close)
-	return nil
+	return t.state.start(&t.listener, scope)
 }
 
 func (t *gatedTProxy) InterfaceUpdated(ctx context.Context) {
@@ -273,7 +221,6 @@ func (t *gatedTProxy) InterfaceUpdated(ctx context.Context) {
 }
 
 func (t *gatedTProxy) NewConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
-	t.barrier.admitted()
 	metadata.Inbound = t.Tag()
 	metadata.InboundType = t.Type()
 	metadata.Destination = M.SocksaddrFromNet(conn.LocalAddr()).Unwrap()
@@ -282,7 +229,15 @@ func (t *gatedTProxy) NewConnection(ctx context.Context, conn net.Conn, metadata
 }
 
 func (t *gatedTProxy) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
-	t.barrier.admitted()
+	a := admissionFrom(ctx)
+	if err := ctx.Err(); err != nil {
+		N.CloseOnHandshakeFailure(conn, onClose, err)
+		return
+	}
+	if !a.claimUDP() {
+		N.CloseOnHandshakeFailure(conn, onClose, net.ErrClosed)
+		return
+	}
 	t.logger.InfoContext(ctx, "inbound packet connection from ", source)
 	t.logger.InfoContext(ctx, "inbound packet connection to ", destination)
 	var metadata adapter.InboundContext
@@ -290,30 +245,34 @@ func (t *gatedTProxy) NewPacketConnectionEx(ctx context.Context, conn N.PacketCo
 	metadata.InboundType = t.Type()
 	metadata.Source = source
 	metadata.Destination = destination
-	metadata.OriginDestination = t.listener.UDPAddr()
+	metadata.OriginDestination = t.listener.udpAddr
 	t.router.RoutePacketConnectionEx(ctx, conn, metadata, onClose)
 }
 
-func (t *gatedTProxy) NewPacket(buffer *buf.Buffer, oob []byte, source M.Socksaddr) {
+func (t *gatedTProxy) newPacket(socket *listener.Listener, packet, oob []byte, source M.Socksaddr) {
 	destination, err := redir.GetOriginalDestinationFromOOB(oob)
 	if err != nil {
 		t.logger.Warn("process packet from ", source, ": get tproxy destination: ", err)
 		return
 	}
-	t.udpNat.NewPacket([][]byte{buffer.Bytes()}, source, M.SocksaddrFromNetIP(destination), nil)
+	t.udpNat.NewPacket([][]byte{packet}, source, M.SocksaddrFromNetIP(destination), socket)
 }
 
 func (t *gatedTProxy) preparePacketConnection(source M.Socksaddr, destination M.Socksaddr, userData any) (bool, context.Context, N.PacketWriter, N.CloseHandlerFunc) {
+	socket := userData.(*listener.Listener)
+	a := t.state.barrier.admitUDP(t.udpTimeout)
+	if a == nil {
+		return false, nil, nil, nil
+	}
 	ctx := log.ContextWithNewID(t.ctx)
 	writer := &tproxyPacketWriter{
 		ctx:         ctx,
-		listener:    t.listener,
+		listener:    socket,
 		source:      source.AddrPort(),
 		destination: destination,
+		admission:   a,
 	}
-	return true, ctx, writer, func(it error) {
-		writer.close()
-	}
+	return true, context.WithValue(ctx, admissionKey{}, a), writer, writer.close
 }
 
 // tproxyPacketWriter writes replies back through a tproxy-marked socket,
@@ -323,6 +282,7 @@ type tproxyPacketWriter struct {
 	listener    *listener.Listener
 	source      netip.AddrPort
 	destination M.Socksaddr
+	admission   *admission
 	access      sync.Mutex
 	conn        *net.UDPConn
 	closed      bool
@@ -374,11 +334,16 @@ func (w *tproxyPacketWriter) listenPacket(destination M.Socksaddr) (*net.UDPConn
 	return packetConn.(*net.UDPConn), nil
 }
 
-func (w *tproxyPacketWriter) close() {
+func (w *tproxyPacketWriter) close(error) {
 	w.access.Lock()
-	defer w.access.Unlock()
+	if w.closed {
+		w.access.Unlock()
+		return
+	}
 	w.closed = true
 	if w.conn != nil {
 		w.conn.Close()
 	}
+	w.access.Unlock()
+	w.admission.release()
 }

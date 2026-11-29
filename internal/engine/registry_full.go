@@ -28,9 +28,11 @@ func Context(ctx context.Context) context.Context {
 	in := inbound.NewRegistry()
 	registerGatedInbounds(in)
 	direct.RegisterInbound(in)
+	out := include.OutboundRegistry()
+	registerSubscriptionEgress(out)
 
 	return box.Context(ctx, in,
-		include.OutboundRegistry(),
+		out,
 		include.EndpointRegistry(),
 		include.DNSTransportRegistry(),
 		service.NewRegistry(),

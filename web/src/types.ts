@@ -55,6 +55,8 @@ export interface Subscription {
   mode: SubscriptionMode
   // Member connection ID used in manual mode.
   selected?: string
+  // Manual selection was lost; no member is selected until the operator picks one.
+  selection_required?: boolean
   auto_update: boolean
   // Periodic refresh cadence in seconds; the backend defaults unset values.
   refresh_interval?: number
@@ -161,9 +163,8 @@ export interface Config {
   clients: Client[] | null
   // Omitted or null uses the startup Go limit, or the daemon's 768 MiB default.
   system?: { memory_limit_mib?: number | null } | null
-  // Runtime revision stamped by GET; PUT carries the draft's base revision so
-  // a stale save cannot roll back a background subscription rotation.
-  revision?: number
+  // Opaque token stamped by the daemon; PUT carries the draft's base token.
+  revision?: string
 }
 
 // Authentication and trusted-network policy for the requesting address.
@@ -229,6 +230,7 @@ export interface Status {
   health?: Record<string, { ok: boolean; checked: string; since: string; latency_ms: number; error?: string }> | null
   // Feed state and runtime selection per subscription ID.
   subscriptions?: Record<string, SubscriptionInfo> | null
+  config_revision?: string
   // A live configuration whose YAML write failed is being retried; a restart
   // before it succeeds would restore older state.
   save_pending?: boolean

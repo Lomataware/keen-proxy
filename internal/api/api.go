@@ -85,7 +85,7 @@ type Server struct {
 }
 
 // LoadToken reads the token file or creates it. created reports first creation
-// so the caller can display the initial token once.
+// so the caller can announce creation without logging the token.
 func LoadToken(path string) (token string, created bool, err error) {
 	if raw, err := os.ReadFile(path); err == nil {
 		if t := strings.TrimSpace(string(raw)); t != "" {
@@ -275,6 +275,7 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) getConfig(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	cfg := s.D.Config()
 	if cfg == nil {
 		writeError(w, http.StatusServiceUnavailable, "daemon is still starting")
@@ -314,6 +315,7 @@ func (s *Server) validateConfig(w http.ResponseWriter, r *http.Request) {
 
 // putConfig validates and applies the complete configuration through the daemon.
 func (s *Server) putConfig(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	cfg, err := decodeConfig(w, r)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid configuration: "+err.Error())
@@ -488,6 +490,10 @@ func (s *Server) subscriptionRefresh(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	ctx = daemon.WithActor(ctx, daemon.Actor{Who: "user", From: clientIP(r)})
 	if err := s.D.RefreshSubscription(ctx, strings.TrimSpace(req.ID)); err != nil {
+		if errors.Is(err, daemon.ErrStaleRevision) {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
 		writeError(w, http.StatusUnprocessableEntity, err.Error())
 		return
 	}

@@ -118,3 +118,27 @@ func TestDisabledManualSelectionBlocks(t *testing.T) {
 		}
 	}
 }
+
+func TestLostManualPinBlocksUntilExplicitSelection(t *testing.T) {
+	cfg := subscriptionCompileConfig()
+	sub := &cfg.Subscriptions[0]
+	sub.Mode, sub.SelectionRequired = model.SubscriptionManual, true
+	dir := t.TempDir()
+	for _, want := range []string{model.TargetBlock, "feed-bbb"} {
+		if err := cfg.Validate(); err != nil {
+			t.Fatal(err)
+		}
+		out, err := Compile(Input{Config: cfg, RuleSetDir: dir})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sc := out.Subscriptions[0]
+		if got := sc.DefaultMember(); got != want {
+			t.Fatalf("runtime default = %q, want %q", got, want)
+		}
+		if want == model.TargetBlock && !slices.Equal(sc.Members, []string{model.TargetBlock}) {
+			t.Fatalf("lost manual pin allows another exit: %v", sc.Members)
+		}
+		sub.Selected, sub.SelectionRequired = "feed-bbb", false
+	}
+}

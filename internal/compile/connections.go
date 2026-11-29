@@ -10,6 +10,7 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/awg"
 	"github.com/ordo-systems/keen-proxy/internal/links"
 	"github.com/ordo-systems/keen-proxy/internal/model"
+	"github.com/ordo-systems/keen-proxy/internal/subscription"
 )
 
 // connOut collects protocol objects and runtime dependencies for all connections.
@@ -35,8 +36,41 @@ func connections(c *model.Config) (connOut, error) {
 			}
 		}
 	}
+	var usedTags map[string]bool
 	for _, cn := range c.Connections {
 		if cn.Disabled || c.FeedDisabled(cn.Subscription) {
+			continue
+		}
+		if cn.Subscription != "" {
+			member, err := subscriptionMember(cn)
+			if err != nil {
+				return out, fmt.Errorf("connection %q: %w", cn.ID, err)
+			}
+			if usedTags == nil {
+				usedTags = make(map[string]bool, len(c.Connections))
+				for _, other := range c.Connections {
+					usedTags[other.ID] = true
+				}
+			}
+			baseTag := "keenproxy-subscription-egress-" + cn.ID
+			tag := baseTag
+			for i := 1; usedTags[tag]; i++ {
+				tag = baseTag + "-" + strconv.Itoa(i)
+			}
+			usedTags[tag] = true
+			member["tag"], member["detour"] = cn.ID, tag
+			egress := obj{"type": "subscription-egress", "tag": tag}
+			// sing-box does not apply socket options at the proxy when it uses a detour.
+			for _, field := range [...]string{"connect_timeout", "tcp_fast_open", "tcp_multi_path", "udp_fragment", "domain_strategy"} {
+				if value, ok := member[field]; ok {
+					egress[field] = value
+				}
+			}
+			out.outbounds = append(out.outbounds, member, egress)
+			// Keep country lookup without letting feeds install LAN interception bypasses.
+			if host, ok := member["server"].(string); ok && host != "" {
+				out.hosts[cn.ID] = host
+			}
 			continue
 		}
 		current = cn.ID
@@ -89,6 +123,29 @@ func connections(c *model.Config) (connOut, error) {
 		}
 	}
 	return out, nil
+}
+
+// subscriptionMember revalidates persisted feed profiles before giving them
+// the compiler-owned detour. No endpoint or arbitrary sing-box type can opt in.
+func subscriptionMember(cn model.Connection) (obj, error) {
+	switch cn.Type {
+	case model.ConnLink:
+		o, err := links.Parse(cn.Link)
+		if err != nil {
+			return nil, err
+		}
+		switch o["type"] {
+		case "vless", "vmess", "trojan", "shadowsocks", "hysteria2", "tuic", "anytls", "socks", "trusttunnel":
+			if subscription.ValidLinkOutbound(o) {
+				return o, nil
+			}
+		}
+	case model.ConnSingBox:
+		if o, ok := subscription.SanitizeOutbound(cn.Outbound); ok {
+			return o, nil
+		}
+	}
+	return nil, fmt.Errorf("unsupported subscription proxy profile")
 }
 
 // wireGuard translates a validated tunnel into a sing-box userspace endpoint.

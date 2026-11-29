@@ -3,12 +3,13 @@ package daemon
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -30,7 +31,8 @@ var errInvalidRevision = errors.New("invalid subscription revision")
 // traffic for a list the operator never saw.
 var ErrStaleRevision = errors.New("subscription revision is stale")
 
-// subState tracks fetch outcomes and a staged update for one subscription.
+// subState tracks one applied source generation. An in-flight fetch holds the
+// pointer, so replacing the state invalidates it even if the URL changes back.
 type subState struct {
 	lastCheck   time.Time
 	lastUpdated time.Time
@@ -41,13 +43,9 @@ type subState struct {
 	failures    int
 	nextRetry   time.Time
 	healthFetch time.Time
-	// generation identifies the feed source (URL and enabled state). It is
-	// bumped whenever either changes so downloads and staged lists from an
-	// old source can never apply under a new one.
-	generation uint64
 	// applyFailures backs off transient activation failures without starving
 	// later downloads: a stuck revision must not stop the feed refreshing.
-	applyFailures int
+	applyFailures  int
 	nextApplyRetry time.Time
 }
 
@@ -56,11 +54,10 @@ type subState struct {
 // servers, not a full config: applying rebases them onto the current config so
 // user edits made while waiting are never overwritten.
 type pendingSubscriptionUpdate struct {
-	servers    []subscription.Server
-	since      time.Time
-	reason     string // periodic, health, manual, initial
-	revision   string // opaque content identity shown to the operator
-	generation uint64 // source generation the list was fetched under
+	servers  []subscription.Server
+	since    time.Time
+	reason   string // periodic, health, manual, initial
+	revision string // unique to this staging, not a content hash
 }
 
 // subscriptionTickInterval bounds how often due checks and idle retries run.
@@ -111,7 +108,7 @@ func (d *Daemon) subscriptionTick(ctx context.Context) {
 			continue
 		}
 		st := d.subStateLocked(s.ID)
-		if st.pending != nil && !now.Before(st.nextApplyRetry) {
+		if st.pending != nil {
 			d.applyPendingLocked(ctx, s.ID, false)
 		}
 		// Downloads stay eligible while a revision is stuck in apply backoff:
@@ -218,7 +215,6 @@ func (d *Daemon) refreshSubscription(ctx context.Context, id, reason string) err
 	}
 	st.fetching = true
 	url := sub.URL
-	gen := st.generation
 	d.mu.Unlock()
 
 	body, userinfo, err := subscription.Fetch(ctx, url)
@@ -229,11 +225,10 @@ func (d *Daemon) refreshSubscription(ctx context.Context, id, reason string) err
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	st.fetching = false
-	sub = d.cfg.SubscriptionByID(id)
-	if sub == nil || sub.URL != url || sub.Disabled || st.generation != gen {
-		return nil // removed, reconfigured or disabled while downloading
+	if d.closed || d.subs[id] != st {
+		return fmt.Errorf("%w: subscription source changed while downloading", ErrStaleRevision)
 	}
+	st.fetching = false
 	st.lastCheck = time.Now()
 	if err != nil {
 		st.err = err.Error()
@@ -255,28 +250,14 @@ func (d *Daemon) refreshSubscription(ctx context.Context, id, reason string) err
 	if reason == "periodic" && len(d.cfg.SubscriptionMembers(id)) == 0 {
 		reason = "initial"
 	}
-	revision := pendingRevision(servers)
-	if st.pending != nil && st.pending.revision == revision && st.pending.generation == gen {
-		// Identical content re-fetched while waiting: keep the staged revision
-		// the panel already shows instead of resetting its identity.
+	if st.pending != nil && reflect.DeepEqual(st.pending.servers, servers) {
+		// Keep the token and apply backoff of the same still-pending update.
 		return d.applyPendingLocked(ctx, id, false)
 	}
-	st.pending = &pendingSubscriptionUpdate{servers: servers, since: time.Now(), reason: reason, revision: revision, generation: gen}
+	st.pending = &pendingSubscriptionUpdate{servers: servers, since: time.Now(), reason: reason, revision: d.nextRevisionLocked()}
 	st.applyFailures = 0
 	st.nextApplyRetry = time.Time{}
 	return d.applyPendingLocked(ctx, id, false)
-}
-
-// pendingRevision is an opaque content identity for one fetched list, stable
-// across re-fetches of identical servers so the panel can bind Apply-now to
-// exactly the revision it displayed.
-func pendingRevision(servers []subscription.Server) string {
-	h := sha256.New()
-	for _, s := range servers {
-		h.Write([]byte(s.Fingerprint()))
-		h.Write([]byte{0})
-	}
-	return hex.EncodeToString(h.Sum(nil)[:16])
 }
 
 // fetchBackoff spaces repeated download failures from 30 s up to 10 min.
@@ -306,17 +287,10 @@ func applyBackoff(failures int) time.Duration {
 // dead.
 func (d *Daemon) applyPendingLocked(ctx context.Context, id string, force bool) error {
 	st := d.subs[id]
-	if st == nil || st.pending == nil {
+	if st == nil || st.pending == nil || (!force && time.Now().Before(st.nextApplyRetry)) {
 		return nil
 	}
 	p := st.pending
-	sub := d.cfg.SubscriptionByID(id)
-	if sub == nil || sub.Disabled || p.generation != st.generation {
-		// The source changed under the staged list; drop it instead of
-		// applying credentials from an old URL or a disabled feed.
-		st.pending = nil
-		return nil
-	}
 	// Rebase onto the current config so concurrent user edits survive.
 	next, changed := stageRefreshedConfig(d.cfg, id, p.servers)
 	if !changed {
@@ -338,7 +312,8 @@ func (d *Daemon) applyPendingLocked(ctx context.Context, id string, force bool) 
 		gate = func() bool { return d.stats.IdleCountExcluding(downMembers) == 0 }
 	}
 	st.pending = nil
-	if err := d.applySubscriptionConfigLocked(ctx, next, id, p.reason, gate); err != nil {
+	err := d.applySubscriptionConfigLocked(ctx, next, id, p.reason, gate)
+	if err != nil && !errors.Is(err, errConfigNotSaved) {
 		if errors.Is(err, engine.ErrRestartDeferred) {
 			// The old core kept running; retry the same revision next tick.
 			st.pending = p
@@ -362,9 +337,10 @@ func (d *Daemon) applyPendingLocked(ctx context.Context, id string, force bool) 
 		st.pending = p
 		return err
 	}
+	// Once the list is live, even if unsaved, only the YAML write can retry.
 	st.applyFailures = 0
 	st.nextApplyRetry = time.Time{}
-	return nil
+	return err
 }
 
 // ApplyPendingSubscription applies the staged server list now, bypassing the
@@ -422,9 +398,8 @@ func (d *Daemon) applySubscriptionConfigLocked(ctx context.Context, cfg *model.C
 	if err := cfg.Validate(); err != nil {
 		return fmt.Errorf("%w: %v", errInvalidRevision, err)
 	}
-	if _, err := compile.Compile(compile.Input{Config: cfg, RuleSetDir: d.opt.RuleSetDir}); err != nil {
-		return fmt.Errorf("%w: the refreshed server list does not compile", errInvalidRevision)
-	}
+	// The real apply compiles with the current network topology. Do not
+	// classify failures from a topology-free preview as feed rejection.
 	parent := d.runCtx
 	if parent == nil {
 		parent = context.Background()
@@ -447,29 +422,35 @@ func (d *Daemon) applySubscriptionConfigLocked(ctx context.Context, cfg *model.C
 		actx = engine.WithRestartGate(actx, gate)
 	}
 	actx = WithActor(actx, Actor{Who: "subscription", From: id})
-	if err := d.applyConfigLocked(actx, cfg, true); err != nil {
+	err = d.applyConfigLocked(actx, cfg, true)
+	if err != nil && !errors.Is(err, errConfigNotSaved) {
 		return err
 	}
 	st := d.subStateLocked(id)
 	st.lastUpdated = time.Now()
 	st.err = ""
+	if errors.Is(err, errConfigNotSaved) {
+		d.audit("subscription", "Subscription updated", id, "warn", "server list refreshed ("+reason+"); configuration save pending")
+		return err
+	}
 	d.audit("subscription", "Subscription updated", id, "ok", "server list refreshed ("+reason+")")
-	d.wakeSubs()
-	return nil
+	return err
 }
 
 // stageRefreshedConfig materializes parsed servers as member connections,
-// preserving disabled flags and remapping a manual selection by endpoint.
+// preserving disabled flags and remapping a manual pin only on a safe rotation.
 // changed reports any persisted difference; whether the engine restarts is
 // decided later from the compiled input bytes.
 func stageRefreshedConfig(cfg *model.Config, subID string, servers []subscription.Server) (next *model.Config, changed bool) {
 	next = cfg.Clone()
 	sub := next.SubscriptionByID(subID)
 	old := map[string]model.Connection{}
+	var hasIntent bool
 	var kept []model.Connection
 	for _, cn := range next.Connections {
 		if cn.Subscription == subID {
 			old[cn.ID] = cn
+			hasIntent = hasIntent || cn.Disabled || cn.ID == sub.Selected
 			continue
 		}
 		kept = append(kept, cn)
@@ -478,16 +459,8 @@ func stageRefreshedConfig(cfg *model.Config, subID string, servers []subscriptio
 	for _, cn := range kept {
 		used[cn.ID] = true
 	}
-	// Index old members by endpoint so a credential rotation (which changes
-	// the fingerprint ID) carries the operator's disabled intent across a
-	// unique match instead of silently re-enabling a disabled server.
-	oldByKey := map[string][]model.Connection{}
-	for _, cn := range old {
-		if k := connectionServerKey(cn); k != "" {
-			oldByKey[k] = append(oldByKey[k], cn)
-		}
-	}
-	var fresh []model.Connection
+	var rotated bool
+	fresh := make([]model.Connection, 0, len(servers))
 	for _, s := range servers {
 		fp := s.Fingerprint()
 		id := subID + "-" + fp
@@ -503,55 +476,27 @@ func stageRefreshedConfig(cfg *model.Config, subID string, servers []subscriptio
 		}
 		if prev, ok := old[id]; ok {
 			cn.Disabled = prev.Disabled
-		} else if k := connectionServerKey(cn); k != "" {
-			if matches := oldByKey[k]; len(matches) == 1 {
-				cn.Disabled = matches[0].Disabled
-			}
+		} else {
+			rotated = true
 		}
 		if cn.Name == "" {
 			cn.Name = subscriptionServerName(s, id)
 		}
 		fresh = append(fresh, cn)
 	}
+	if rotated && hasIntent {
+		carryRotationIntent(old, fresh, sub)
+	}
 	// Stable order keeps provider reshuffles from restarting the engine.
 	sort.Slice(fresh, func(i, j int) bool { return fresh[i].ID < fresh[j].ID })
 
-	if sub.Mode == model.SubscriptionManual {
-		// A fresh feed has no selection yet: start with the first server.
-		if sub.Selected == "" && len(fresh) > 0 {
+	if sub.Mode == model.SubscriptionManual && !sub.SelectionRequired {
+		switch {
+		case sub.Selected == "" && len(fresh) > 0:
+			// Only first materialization is allowed to make a manual choice.
 			sub.Selected = fresh[0].ID
-		}
-		if sub.Selected != "" {
-			found := false
-			for _, cn := range fresh {
-				if cn.ID == sub.Selected {
-					found = true
-				}
-			}
-			if !found {
-				if prev, ok := old[sub.Selected]; ok {
-					key := connectionServerKey(prev)
-					// Remap only on a unique endpoint match: several profiles
-					// sharing a CDN address must not transfer the selection to
-					// an arbitrary one. The matched member carries its disabled
-					// state, so a blocked manual route stays blocked.
-					var match string
-					matches := 0
-					for _, cn := range fresh {
-						if key != "" && connectionServerKey(cn) == key {
-							match = cn.ID
-							matches++
-						}
-					}
-					if matches == 1 {
-						sub.Selected = match
-						found = true
-					}
-				}
-				if !found {
-					sub.Mode, sub.Selected = model.SubscriptionAuto, ""
-				}
-			}
+		case sub.Selected != "" && !slices.ContainsFunc(fresh, func(cn model.Connection) bool { return cn.ID == sub.Selected }):
+			sub.Selected, sub.SelectionRequired = "", true
 		}
 	}
 
@@ -565,7 +510,7 @@ func stageRefreshedConfig(cfg *model.Config, subID string, servers []subscriptio
 	conns = append(conns, fresh...)
 	conns = append(conns, kept[insert:]...)
 	next.Connections = conns
-	changed = len(cfg.Connections) != len(next.Connections) || !slices.EqualFunc(cfg.Connections, next.Connections, func(a, b model.Connection) bool {
+	changed = *sub != *cfg.SubscriptionByID(subID) || !slices.EqualFunc(cfg.Connections, next.Connections, func(a, b model.Connection) bool {
 		return a.ID == b.ID && a.Name == b.Name && a.Disabled == b.Disabled && a.Subscription == b.Subscription
 	})
 	return next, changed
@@ -589,16 +534,76 @@ func subscriptionServerName(s subscription.Server, fallback string) string {
 	return fallback
 }
 
-// connectionServerKey identifies an endpoint across credential rotations.
-func connectionServerKey(cn model.Connection) string {
+// carryRotationIntent matches credentials changed on an otherwise identical
+// profile, and only when that profile is unique on both sides. Exact ID
+// matches already retain their own intent and take precedence.
+func carryRotationIntent(old map[string]model.Connection, fresh []model.Connection, sub *model.Subscription) {
+	oldIDs := make(map[string]string, len(old))
+	for id, cn := range old {
+		if key := connectionRotationKey(cn); key != "" {
+			if _, duplicate := oldIDs[key]; duplicate {
+				oldIDs[key] = ""
+			} else {
+				oldIDs[key] = id
+			}
+		}
+	}
+	newIndices := make(map[string]int, len(fresh))
+	for i, cn := range fresh {
+		if key := connectionRotationKey(cn); oldIDs[key] != "" {
+			if _, duplicate := newIndices[key]; duplicate {
+				newIndices[key] = -1
+			} else {
+				newIndices[key] = i
+			}
+		}
+	}
+	for key, i := range newIndices {
+		if i < 0 {
+			continue
+		}
+		cn := &fresh[i]
+		if _, exact := old[cn.ID]; exact {
+			continue
+		}
+		prev := old[oldIDs[key]]
+		cn.Disabled = prev.Disabled
+		if sub.Selected == prev.ID {
+			sub.Selected = cn.ID
+		}
+	}
+}
+
+func connectionRotationKey(cn model.Connection) string {
 	s := subscription.Server{Link: cn.Link, Outbound: cn.Outbound}
 	o, err := s.ParseOutbound()
+	host, _ := o["server"].(string)
+	if err != nil || host == "" || (o["server_port"] == nil && o["server_ports"] == nil) {
+		return ""
+	}
+	identity := make(map[string]any, len(o))
+	for k, v := range o {
+		switch k {
+		case "tag", "uuid", "username", "password", "auth", "auth_str", "obfs_password":
+			// Keep TLS and transport identity, not client credentials.
+		case "obfs":
+			if fields, ok := v.(map[string]any); ok {
+				if _, hasPassword := fields["password"]; hasPassword {
+					fields = maps.Clone(fields)
+					delete(fields, "password")
+				}
+				v = fields
+			}
+			identity[k] = v
+		default:
+			identity[k] = v
+		}
+	}
+	raw, err := json.Marshal(identity)
 	if err != nil {
 		return ""
 	}
-	typ, _ := o["type"].(string)
-	host, _ := o["server"].(string)
-	return fmt.Sprintf("%s|%s|%v", typ, host, o["server_port"])
+	return string(raw)
 }
 
 // pickSubscription chooses the active member. Manual mode honors the selected
@@ -606,17 +611,8 @@ func connectionServerKey(cn model.Connection) string {
 // member unless another is clearly faster, and moves to the best responsive
 // member once the current is down.
 func pickSubscription(sc compile.SubscriptionChain, cur string, hs map[string]*health, now time.Time, downAfter time.Duration) string {
-	if len(sc.Members) == 0 {
-		return ""
-	}
-	if sc.Members[0] == model.TargetBlock {
-		return model.TargetBlock
-	}
-	if sc.Mode == model.SubscriptionManual {
-		if slices.Contains(sc.Members, sc.Selected) {
-			return sc.Selected
-		}
-		return sc.Members[0]
+	if sc.Mode == model.SubscriptionManual || len(sc.Members) == 0 || sc.Members[0] == model.TargetBlock {
+		return sc.DefaultMember()
 	}
 	if !slices.Contains(sc.Members, cur) {
 		cur = sc.Members[0]
@@ -719,31 +715,48 @@ func (d *Daemon) subscriptionInfoLocked() map[string]SubscriptionInfo {
 	return out
 }
 
-// pruneSubsLocked discards state for subscriptions removed from the config.
-func (d *Daemon) pruneSubsLocked() {
-	for id := range d.subs {
-		if d.cfg.SubscriptionByID(id) == nil {
-			delete(d.subs, id)
-		}
-	}
-}
-
-// syncSubGenerationsLocked invalidates staged work when a feed's URL or
-// enabled state changes, so a download started under the old source can never
-// stage or apply under the new one.
-func (d *Daemon) syncSubGenerationsLocked(prev, next *model.Config) {
+// prepareSubscriptionChanges removes old-source members before validation
+// when a URL is changed. Persisting the replacement as an empty feed both
+// blocks old credentials and schedules the first download after a restart.
+func prepareSubscriptionChanges(prev, next *model.Config) {
 	if prev == nil {
 		return
 	}
-	for _, s := range next.Subscriptions {
-		st := d.subs[s.ID]
-		if st == nil {
+	var changed map[string]bool
+	for i := range next.Subscriptions {
+		s := &next.Subscriptions[i]
+		old := prev.SubscriptionByID(s.ID)
+		if old == nil {
 			continue
 		}
-		old := prev.SubscriptionByID(s.ID)
-		if old == nil || old.URL != s.URL || old.Disabled != s.Disabled {
-			st.generation++
-			st.pending = nil
+		if s.Mode == model.SubscriptionManual && s.Selected == "" && old.SelectionRequired {
+			s.SelectionRequired = true
+		}
+		if old.URL != s.URL {
+			if changed == nil {
+				changed = make(map[string]bool)
+			}
+			changed[s.ID] = true
+			if s.Mode == model.SubscriptionManual && (s.Selected != "" || old.Selected != "" || old.SelectionRequired) {
+				s.Selected, s.SelectionRequired = "", true
+			}
+		}
+	}
+	if len(changed) > 0 {
+		next.Connections = slices.DeleteFunc(next.Connections, func(cn model.Connection) bool { return changed[cn.Subscription] })
+	}
+}
+
+// syncSubscriptionSourcesLocked invalidates state only on commit, after the
+// new configuration is known to be live (even if its save is still pending).
+func (d *Daemon) syncSubscriptionSourcesLocked(prev, next *model.Config) {
+	if prev == nil {
+		return
+	}
+	for id := range d.subs {
+		old, s := prev.SubscriptionByID(id), next.SubscriptionByID(id)
+		if old == nil || s == nil || old.URL != s.URL || old.Disabled != s.Disabled {
+			delete(d.subs, id)
 		}
 	}
 }
@@ -777,6 +790,9 @@ func (d *Daemon) retireRemovedLocked() {
 			continue
 		}
 		delete(d.retiredTags, tag)
+		if d.cfg.SubscriptionByID(tag) != nil {
+			continue // a subscription may reuse this connection's class name
+		}
 		name := "clients-full-" + tag + ".json"
 		if err := os.Remove(filepath.Join(d.opt.RuleSetDir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			d.log.Warn("retired rule-set file not removed", "file", name, "err", err)
@@ -793,6 +809,7 @@ func (d *Daemon) trackRemovedConnectionsLocked(prev, next *model.Config) {
 	kept := make(map[string]bool, len(next.Connections))
 	for _, cn := range next.Connections {
 		kept[cn.ID] = true
+		delete(d.retiredTags, cn.ID)
 	}
 	for _, cn := range prev.Connections {
 		if !kept[cn.ID] {

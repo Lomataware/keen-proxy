@@ -159,8 +159,8 @@ func TestRetireDropsIdleHistoryOnly(t *testing.T) {
 	if !tr.Retire("rotated") {
 		t.Error("idle retired tag must be dropped")
 	}
-	if tr.Retire("rotated") {
-		t.Error("second retire must report nothing removed")
+	if !tr.Retire("rotated") || !tr.Retire("never-used") {
+		t.Error("already absent tags must report completed retirement")
 	}
 	for _, o := range tr.Snapshot(false).Outbounds {
 		if o.Tag == "rotated" {

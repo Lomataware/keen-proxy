@@ -329,11 +329,13 @@ type SubscriptionChain struct {
 // DefaultMember is the member a subscription starts with before probing.
 func (sc SubscriptionChain) DefaultMember() string {
 	if sc.Mode == model.SubscriptionManual {
-		for _, m := range sc.Members {
-			if m == sc.Selected {
-				return m
-			}
+		if slices.Contains(sc.Members, sc.Selected) {
+			return sc.Selected
 		}
+		return model.TargetBlock
+	}
+	if len(sc.Members) == 0 {
+		return model.TargetBlock
 	}
 	return sc.Members[0]
 }
@@ -348,12 +350,11 @@ func subscriptions(c *model.Config) ([]SubscriptionChain, map[string]string) {
 	tags := map[string]string{}
 	for _, s := range c.Subscriptions {
 		sc := SubscriptionChain{ID: s.ID, Tag: SubscriptionTagPrefix + s.ID, Mode: s.Mode, Selected: s.Selected}
-		if !s.Disabled {
+		if !s.Disabled && !s.SelectionRequired {
 			sc.Members = c.ActiveSubscriptionMembers(s.ID)
 			if s.Mode == model.SubscriptionManual && !slices.Contains(sc.Members, s.Selected) {
-				// A disabled manual selection blocks until the operator picks
-				// another server; it must not silently route via another exit.
-				sc.Members = []string{model.TargetBlock}
+				// A missing or disabled manual selection must never use another exit.
+				sc.Members = nil
 			}
 		}
 		if len(sc.Members) == 0 {

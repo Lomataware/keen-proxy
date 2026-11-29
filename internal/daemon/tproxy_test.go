@@ -114,12 +114,19 @@ func TestUnavailableSavedTProxyKeepsConfigAndCanRecover(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("management-only callback did not run")
 	}
+	startupRevision := d.Config().Revision
+	if startupRevision == "" {
+		t.Fatal("management-only startup must publish a revision")
+	}
 	assertInactive := func() {
 		t.Helper()
 		saved := d.Config()
 		status := d.Status(ctx)
 		if saved == nil || saved.Intercept.Mode != model.InterceptTProxy || status.DNS != "" || status.Firewall || !d.TProxyReadiness(ctx).StartupBlocked || len(d.NoTokenFrom()) != 1 {
 			t.Fatalf("saved mode or management state lost: saved=%+v status=%+v", saved, status)
+		}
+		if saved.Revision != startupRevision || d.live.Load().Revision != startupRevision || status.SavePending {
+			t.Fatal("failed recovery published a new or unsaved configuration")
 		}
 		if _, _, running := d.eng.Outbound(model.TargetDirect); running {
 			t.Error("interception engine is running in inactive state")
@@ -222,6 +229,9 @@ func TestUnavailableSavedTProxyKeepsConfigAndCanRecover(t *testing.T) {
 	}
 	if err := d.Apply(ctx, redirect); err != nil {
 		t.Fatalf("activate REDIRECT from blocked startup: %v", err)
+	}
+	if redirect.Revision == startupRevision || redirect.Revision != d.Config().Revision {
+		t.Fatal("successful recovery did not stamp the committed configuration")
 	}
 	if status := d.Status(ctx); status.Mode != string(model.InterceptRedirect) || status.DNS == "" || !status.Firewall || d.TProxyReadiness(ctx).StartupBlocked {
 		t.Fatalf("REDIRECT did not activate and clear blocked state: %+v", status)
@@ -401,12 +411,17 @@ func TestSuccessfulSavedRetryPreservesConfigurationFiles(t *testing.T) {
 	t.Cleanup(d.shutdown)
 	// Seed the state a blocked startup hands to recovery, using REDIRECT so
 	// this portable test does not need a transparent socket or host routing.
+	cfg.Revision = d.nextRevisionLocked()
+	savedRevision := cfg.Revision
 	d.cfg = cfg
 	d.live.Store(cfg)
 	activated := make(chan struct{})
 	d.startupBlocked = activated
 	if err := d.RetrySavedTProxy(t.Context()); err != nil {
 		t.Fatal(err)
+	}
+	if got := d.Config().Revision; cfg.Revision != savedRevision || got == "" || got == savedRevision {
+		t.Fatal("saved recovery must stamp a new snapshot, not mutate the published one")
 	}
 	select {
 	case <-activated:

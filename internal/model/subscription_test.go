@@ -61,14 +61,14 @@ func TestSubscriptionManualSelection(t *testing.T) {
 
 func TestSubscriptionValidationErrors(t *testing.T) {
 	for name, mutate := range map[string]func(*Config){
-		"bad url":       func(c *Config) { c.Subscriptions[0].URL = "ftp://x" },
-		"bad mode":      func(c *Config) { c.Subscriptions[0].Mode = "random" },
+		"bad url":        func(c *Config) { c.Subscriptions[0].URL = "ftp://x" },
+		"bad mode":       func(c *Config) { c.Subscriptions[0].Mode = "random" },
 		"short interval": func(c *Config) { c.Subscriptions[0].RefreshInterval = 10 },
 		"dup id": func(c *Config) {
 			c.Subscriptions = append(c.Subscriptions, c.Subscriptions[0])
 		},
-		"collision": func(c *Config) { c.Connections[0].ID = "feed" },
-		"orphan member": func(c *Config) { c.Connections[0].Subscription = "missing" },
+		"collision":       func(c *Config) { c.Connections[0].ID = "feed" },
+		"orphan member":   func(c *Config) { c.Connections[0].Subscription = "missing" },
 		"member fallback": func(c *Config) { c.Connections[0].Fallback = "feed-bbb" },
 		"fallback to member": func(c *Config) {
 			c.Connections = append(c.Connections, Connection{ID: "plain", Type: ConnLink, Link: "trojan://pw@c.example:443#C", Fallback: "feed-aaa"})
@@ -133,6 +133,23 @@ func TestSubscriptionManualWithoutMembers(t *testing.T) {
 	}
 }
 
+func TestSubscriptionLostPinValidation(t *testing.T) {
+	c := subscriptionConfig()
+	sub := &c.Subscriptions[0]
+	sub.Mode, sub.SelectionRequired = SubscriptionManual, true
+	if err := c.Validate(); err != nil {
+		t.Fatalf("a blocked manual feed must remain editable: %v", err)
+	}
+	sub.Selected = "feed-aaa"
+	if err := c.Validate(); err == nil {
+		t.Fatal("selection_required cannot coexist with a selected member")
+	}
+	sub.Selected, sub.Mode = "", SubscriptionAuto
+	if err := c.Validate(); err == nil {
+		t.Fatal("selection_required is only meaningful in manual mode")
+	}
+}
+
 func TestSubscriptionMembers(t *testing.T) {
 	c := subscriptionConfig()
 	c.Connections[1].Disabled = true
@@ -148,7 +165,7 @@ func TestSubscriptionMembers(t *testing.T) {
 // reference bypasses the feed's enabled state and selection.
 func TestSubscriptionMemberTargetsRejected(t *testing.T) {
 	for name, mutate := range map[string]func(*Config){
-		"group target":  func(c *Config) { c.Groups = []Group{{Name: "G", Target: "feed-aaa", Entries: []string{"x.com"}}} },
+		"group target": func(c *Config) { c.Groups = []Group{{Name: "G", Target: "feed-aaa", Entries: []string{"x.com"}}} },
 		"network target": func(c *Config) {
 			c.Networks = []Network{{Name: "N", CIDR: "192.168.7.0/24", Mode: ModeFull, Target: "feed-aaa"}}
 		},

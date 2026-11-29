@@ -166,7 +166,7 @@ func TestSubscriptionFullClientClass(t *testing.T) {
 	}
 }
 
-func TestSubscriptionServerBypass(t *testing.T) {
+func TestSubscriptionServerHosts(t *testing.T) {
 	out, _ := compileSubscription(t, "auto")
 	if out.ServerHosts["feed-aaa"] != "a.example" || out.ServerHosts["feed-bbb"] != "b.example" {
 		t.Errorf("server hosts: %v", out.ServerHosts)

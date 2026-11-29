@@ -1,5 +1,10 @@
 package subscription
 
+import (
+	"strconv"
+	"strings"
+)
+
 // Remote feeds are untrusted input: the parser decodes them into proxy
 // profiles with an explicit type and field allowlist instead of forwarding
 // provider-owned maps to the engine. sing-box registers outbounds whose
@@ -12,7 +17,7 @@ package subscription
 // sanitizeOutbound. Anything outside these lists is dropped, so a feed cannot
 // smuggle engine options through a supported protocol.
 var proxyFields = map[string][]string{
-	"shadowsocks": {"method", "password", "plugin", "plugin_opts", "udp_over_tcp", "udp_over_tcp_version"},
+	"shadowsocks": {"method", "password", "udp_over_tcp", "udp_over_tcp_version"},
 	"vmess":       {"uuid", "security", "alter_id", "global_padding", "authenticated_length", "packet_encoding"},
 	"vless":       {"uuid", "flow", "packet_encoding", "encryption"},
 	"trojan":      {"password"},
@@ -28,11 +33,11 @@ var proxyFields = map[string][]string{
 		"uuid", "password", "congestion_control", "udp_relay_mode", "udp_over_stream",
 		"zero_rtt_handshake", "heartbeat",
 	},
-	"anytls":     {"password", "idle_session_check_interval", "idle_session_timeout", "min_idle_session"},
-	"shadowtls":  {"password", "version"},
-	"naive":      {"username", "password", "quic", "insecure_concurrency"},
-	"socks":      {"version", "username", "password", "udp_over_tcp", "udp_over_tcp_version"},
-	"http":       {"username", "password", "path", "headers"},
+	"anytls":    {"password", "idle_session_check_interval", "idle_session_timeout", "min_idle_session"},
+	"shadowtls": {"password", "version"},
+	"naive":     {"username", "password", "quic", "insecure_concurrency"},
+	"socks":     {"version", "username", "password", "udp_over_tcp", "udp_over_tcp_version"},
+	"http":      {"username", "password", "path", "headers"},
 }
 
 // sharedProxyFields are dial options every accepted proxy profile may carry.
@@ -79,14 +84,23 @@ var xmuxFields = []string{
 	"h_max_request_times", "h_max_reusable_secs", "h_keep_alive_period",
 }
 
-// sanitizeOutbound rebuilds one JSON outbound from allowlisted fields only.
-// It reports false for unsupported types and malformed endpoints so a feed
-// with a few usable entries still refreshes while hostile ones are skipped.
-func sanitizeOutbound(o map[string]any) (map[string]any, bool) {
+// SanitizeOutbound rebuilds a subscription-owned JSON outbound from allowlisted
+// fields only. It rejects unsupported types, malformed endpoints and unsafe
+// transport options. It is not intended for standalone user-owned outbounds.
+func SanitizeOutbound(o map[string]any) (map[string]any, bool) {
 	typ, _ := o["type"].(string)
 	fields, ok := proxyFields[typ]
 	if !ok {
 		return nil, false
+	}
+	// SIP003 options can name local files. Dropping only the fields would
+	// silently change the requested transport, so reject the entry instead.
+	if typ == "shadowsocks" {
+		for _, field := range []string{"plugin", "plugin_opts"} {
+			if value := o[field]; value != nil && value != "" {
+				return nil, false
+			}
+		}
 	}
 	host, _ := o["server"].(string)
 	if host == "" {
@@ -115,20 +129,19 @@ func sanitizeOutbound(o map[string]any) (map[string]any, bool) {
 				return nil, false
 			}
 			if t != nil {
-				if u, ok := sanitizeNested(t["utls"], utlsFields); ok && u != nil {
-					t["utls"] = u
-				} else {
-					delete(t, "utls")
-				}
-				if r, ok := sanitizeNested(t["reality"], realityFields); ok && r != nil {
-					t["reality"] = r
-				} else {
-					delete(t, "reality")
-				}
-				if e, ok := sanitizeNested(t["ech"], echFields); ok && e != nil {
-					t["ech"] = e
-				} else {
-					delete(t, "ech")
+				for _, nested := range [...]struct {
+					name   string
+					fields []string
+				}{{"utls", utlsFields}, {"reality", realityFields}, {"ech", echFields}} {
+					value, ok := sanitizeNested(t[nested.name], nested.fields)
+					if !ok {
+						return nil, false
+					}
+					if value == nil {
+						delete(t, nested.name)
+					} else {
+						t[nested.name] = value
+					}
 				}
 				out["tls"] = t
 			}
@@ -188,7 +201,7 @@ func sanitizeTransport(val any) (map[string]any, bool) {
 	}
 	typ, _ := m["type"].(string)
 	fields, ok := transportFields[typ]
-	if !ok {
+	if !ok || !validSubscriptionXHTTP(m) {
 		return nil, false
 	}
 	out, ok := sanitizeNested(m, fields)
@@ -201,6 +214,58 @@ func sanitizeTransport(val any) (map[string]any, bool) {
 		delete(out, "xmux")
 	}
 	return out, true
+}
+
+// ValidLinkOutbound checks resource limits on an outbound parsed from a
+// subscription link, without applying the raw JSON field allowlist to it.
+func ValidLinkOutbound(o map[string]any) bool {
+	transport, _ := o["transport"].(map[string]any)
+	return validSubscriptionXHTTP(transport)
+}
+
+// XHTTP allocates padding per request and session IDs per connection, and
+// sc_max_each_post_bytes bounds the pending upload buffer. Keep remote
+// profiles within router-friendly limits, leaving room for the engine's
+// defaults (100-1000-byte padding, UUID session ID, 1,000,000-byte POSTs).
+func validSubscriptionXHTTP(m map[string]any) bool {
+	if m["type"] != "xhttp" {
+		return true
+	}
+	for _, limit := range [...]struct {
+		name     string
+		min, max int
+	}{
+		{"x_padding_bytes", 0, 4 << 10},
+		{"session_length", 1, 256},
+		{"sc_max_each_post_bytes", 0, 1 << 20},
+	} {
+		v, present := m[limit.name]
+		if !present {
+			continue
+		}
+		s, ok := v.(string) // Both share links and engine JSON use strings here.
+		if !ok {
+			return false
+		}
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue // The engine uses its default.
+		}
+		// The engine accepts either a scalar or a range and sorts reversed
+		// endpoints. Check both bounds without rewriting the profile.
+		lo, hi, hasMax := strings.Cut(s, "-")
+		n, err := strconv.Atoi(strings.TrimSpace(lo))
+		if err != nil || n < limit.min || n > limit.max {
+			return false
+		}
+		if hasMax {
+			n, err := strconv.Atoi(strings.TrimSpace(hi))
+			if err != nil || n < limit.min || n > limit.max {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // portNumber accepts JSON numbers and numeric strings in the valid range.
@@ -219,4 +284,3 @@ func portNumber(v any) (int, bool) {
 	}
 	return int(n), true
 }
-

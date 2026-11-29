@@ -6,6 +6,7 @@ package daemon
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -19,6 +20,7 @@ import (
 	"runtime/debug"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -91,19 +93,20 @@ type Daemon struct {
 	// startupBlocked is protected by mu and closed on first successful activation.
 	startupBlocked chan struct{}
 
-	mu           sync.Mutex // serializes apply and protects runtime state below, except atomic live
-	runCtx       context.Context
-	closed       bool
-	cfg          *model.Config
-	// cfgRev identifies the applied configuration so a stale panel draft
-	// cannot roll back a background subscription rotation.
-	cfgRev uint64
+	mu     sync.Mutex // serializes apply and protects runtime state below, except atomic live
+	runCtx context.Context
+	closed bool
+	cfg    *model.Config
+	// Revisions for config snapshots and staged feed updates are unique across
+	// the daemon lifetime and must not repeat on restart.
+	revisionEpoch string
+	revisionSeq   uint64
 	// unsaved keeps an applied configuration whose YAML write failed, for
 	// persistence retries without another engine restart.
 	unsaved *model.Config
 	// retiredTags lists removed connection IDs whose tracker history and
 	// rule-set files are dropped once their last flow closes.
-	retiredTags map[string]bool
+	retiredTags  map[string]bool
 	eng          engine.Engine
 	dns          *dnsfront.Server
 	route        netfilter.TProxyRoute
@@ -192,6 +195,7 @@ func New(opt Options) *Daemon {
 		domains: domaincache.New(time.Now), domainSlots: make(chan struct{}, 4), domainWake: make(chan struct{}, 1), domainUrgent: make(chan struct{}, 1), opt: opt, log: opt.Log, stats: stats.NewTracker(), journals: opt.Journals,
 		active: map[string]string{}, health: map[string]*health{}, allDown: map[string]bool{},
 		subs: map[string]*subState{}, subWake: make(chan struct{}, 1),
+		revisionEpoch: rand.Text(),
 	}
 	d.tproxyProbe = opt.Firewall.TProxyReadiness
 	d.moduleDiagnostics = opt.Firewall.KernelModuleDiagnostics
@@ -264,6 +268,7 @@ func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context,
 		return nil, err
 	}
 	catalog.AutoUpdate(cfg)
+	cfg.Revision = d.nextRevisionLocked()
 	d.started = time.Now()
 	tproxyEnrolled, autoloadErr := d.autoloadKernelModulesLocked(ctx, cfg.Intercept.Mode == model.InterceptTProxy)
 	blocked := d.tproxyPreflight(ctx, cfg, autoloadErr)
@@ -323,7 +328,6 @@ func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context,
 		d.startupBlocked = make(chan struct{})
 		d.cfg = cfg
 		d.live.Store(cfg)
-		d.stampStartupRevisionLocked(cfg)
 		d.log.Warn("keenProxy started without interception", "err", blocked)
 		d.audit("system", "Start keenProxy without interception", "core", "warn", blocked.Error())
 		if d.opt.OnStartupBlocked != nil {
@@ -331,7 +335,7 @@ func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context,
 		}
 		return d.startupBlocked, nil
 	}
-	d.stampStartupRevisionLocked(cfg)
+	d.live.Store(cfg)
 	d.log.Info("keenProxy started", "mode", cfg.Intercept.Mode, "sources", d.plan.SourceCount(), "dns", d.dns.Addr())
 	d.audit("system", "Start keenProxy", "core", "ok",
 		fmt.Sprintf("interception %s, sources %d, DNS %s", cfg.Intercept.Mode, d.plan.SourceCount(), d.dns.Addr()))
@@ -346,22 +350,27 @@ func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context,
 // rejected instead of restoring old server credentials.
 var ErrStaleConfig = errors.New("configuration revision is stale")
 
-// stampStartupRevisionLocked issues a nonzero revision for the startup
-// configuration. Startup applies through applyLocked, which does not advance
-// the revision; without this the first panel GET would omit revision and its
-// draft would save unconditionally, able to roll back a background rotation.
-func (d *Daemon) stampStartupRevisionLocked(cfg *model.Config) {
-	d.cfgRev++
-	cfg.Revision = d.cfgRev
+var errConfigNotSaved = errors.New("configuration applied but not saved")
+
+func (d *Daemon) nextRevisionLocked() string {
+	d.revisionSeq++
+	return d.revisionEpoch + ":" + strconv.FormatUint(d.revisionSeq, 36)
 }
 
-// Apply validates, applies, and persists configuration. Recovery from blocked
-// startup commits only after saving; an already-active daemon can report an
-// applied-but-unsaved change.
+// Apply validates, applies, and persists configuration. A live commit stamps
+// cfg with its new revision, even when an active daemon fails to save it.
+// Recovery from blocked startup commits only after saving.
 func (d *Daemon) Apply(ctx context.Context, cfg *model.Config) error {
 	by, from := applyActor(ctx)
 	cfg.Defaults()
 	catalog.AutoUpdate(cfg)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if cfg.Revision != "" && (d.cfg == nil || cfg.Revision != d.cfg.Revision) {
+		d.audit(by, "Configuration rejected", "config", "error", "stale configuration revision"+from)
+		return fmt.Errorf("%w: reload the panel and reapply your edits", ErrStaleConfig)
+	}
+	prepareSubscriptionChanges(d.cfg, cfg)
 	if err := cfg.Validate(); err != nil {
 		d.audit(by, "Configuration rejected", "config", "error", err.Error()+from)
 		return err
@@ -370,12 +379,6 @@ func (d *Daemon) Apply(ctx context.Context, cfg *model.Config) error {
 	if _, err := compile.Compile(compile.Input{Config: cfg, RuleSetDir: d.opt.RuleSetDir}); err != nil {
 		d.audit(by, "Configuration rejected", "config", "error", err.Error()+from)
 		return err
-	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if cfg.Revision != 0 && d.cfg != nil && cfg.Revision != d.cfgRev {
-		d.audit(by, "Configuration rejected", "config", "error", "stale configuration revision"+from)
-		return fmt.Errorf("%w: reload the panel and reapply your edits", ErrStaleConfig)
 	}
 	return d.applyConfigLocked(ctx, cfg, true)
 }
@@ -399,6 +402,12 @@ func (d *Daemon) applyAdmissionLocked(ctx context.Context) error {
 func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save bool) error {
 	if err := d.applyAdmissionLocked(ctx); err != nil {
 		return err
+	}
+	if cfg == d.cfg {
+		// Saved recovery can reuse the current config; do not restamp an
+		// already published snapshot in place.
+		candidate := *cfg
+		cfg = &candidate
 	}
 	by, from := applyActor(ctx)
 	if err := d.tproxyPreflight(ctx, cfg, nil); err != nil {
@@ -494,6 +503,7 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 		return err
 	}
 	d.neighborUpdatePending = false
+	var saveErr error
 	if activation != nil {
 		err := d.applyAdmissionLocked(ctx)
 		if err == nil && save {
@@ -506,21 +516,31 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 			return err
 		}
 		d.commitMemoryLimit(cfg)
-		d.live.Store(cfg)
+	} else if save {
+		saveErr = d.persistConfig(cfg, false)
+	}
+	d.unsaved = nil
+	if saveErr != nil {
+		d.unsaved = cfg
+	}
+	cfg.Revision = d.nextRevisionLocked()
+	d.syncSubscriptionSourcesLocked(prev, cfg)
+	d.trackRemovedConnectionsLocked(prev, cfg)
+	d.live.Store(cfg)
+	if activation != nil {
 		d.startupBlocked = nil
 		close(activation)
-	} else if save {
-		if err := d.persistConfig(cfg, false); err != nil {
-			d.unsaved = cfg
-			d.audit(by, "Configuration applied but not saved", "config", "warn", err.Error()+from)
-			return fmt.Errorf("configuration applied but not saved: %w", err)
-		}
-		d.unsaved = nil
 	}
-	d.cfgRev++
-	cfg.Revision = d.cfgRev
-	d.syncSubGenerationsLocked(prev, cfg)
-	d.trackRemovedConnectionsLocked(prev, cfg)
+	if prev == nil || !reflect.DeepEqual(prev.GeoIP, cfg.GeoIP) {
+		// New or re-enabled databases download without waiting for the next check.
+		d.wakeGeo()
+	}
+	d.wakeSubs()
+	go d.refreshConnCountries(context.Background())
+	if saveErr != nil {
+		d.audit(by, "Configuration applied but not saved", "config", "warn", saveErr.Error()+from)
+		return fmt.Errorf("%w: %w", errConfigNotSaved, saveErr)
+	}
 	action := "Apply configuration"
 	if save {
 		d.log.Info("configuration applied and saved")
@@ -533,12 +553,6 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 		core = "core restarted"
 	}
 	d.audit(by, action, "config", "ok", changes+"; "+core+from)
-	if prev == nil || !reflect.DeepEqual(prev.GeoIP, cfg.GeoIP) {
-		// New or re-enabled databases download without waiting for the next check.
-		d.wakeGeo()
-	}
-	d.wakeSubs()
-	go d.refreshConnCountries(context.Background())
 	return nil
 }
 
@@ -730,9 +744,6 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, to
 		d.reloadGeoLocked(cfg)
 	}
 	d.cfg = cfg
-	if d.startupBlocked == nil {
-		d.live.Store(cfg)
-	}
 	d.coreRestarted = false
 	if err := d.publishCompiledLocked(out); err != nil {
 		d.dependenciesPending = true
@@ -878,7 +889,7 @@ func (d *Daemon) restoreInactiveLocked(cfg *model.Config) {
 		d.reloadGeoLocked(cfg)
 	}
 	d.cfg = cfg
-	d.chains, d.serverHosts = nil, nil
+	d.chains, d.subChains, d.serverHosts = nil, nil, nil
 	d.reselectLocked()
 	d.filters.Configure(cfg.Filters)
 	d.resetDomainGeneration()
@@ -1144,7 +1155,6 @@ func (d *Daemon) publishCompiledLocked(out compile.Output) error {
 	d.serverHosts = out.ServerHosts
 	d.chains = out.Failover
 	d.subChains = out.Subscriptions
-	d.pruneSubsLocked()
 	d.pruneClientClassFiles(out.RuleSets)
 	return nil
 }
@@ -1204,8 +1214,7 @@ func (d *Daemon) NoTokenFrom() []netip.Prefix {
 	return nil
 }
 
-// Config returns a deep copy of the current configuration, stamped with the
-// revision a PUT must carry to prove the draft was created from this state.
+// Config returns a deep copy of the current configuration and its revision.
 func (d *Daemon) Config() *model.Config {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -1213,7 +1222,7 @@ func (d *Daemon) Config() *model.Config {
 		return nil
 	}
 	clone := d.cfg.Clone()
-	clone.Revision = d.cfgRev
+	clone.Revision = d.cfg.Revision
 	return clone
 }
 
@@ -1239,6 +1248,8 @@ type Status struct {
 	Health map[string]ConnHealth `json:"health"`
 	// Subscriptions maps subscription IDs to feed state and runtime selection.
 	Subscriptions map[string]SubscriptionInfo `json:"subscriptions,omitempty"`
+	// ConfigRevision identifies the applied snapshot that owns the feed status.
+	ConfigRevision string `json:"config_revision,omitempty"`
 	// SavePending marks a live configuration whose YAML write failed and is
 	// being retried; a restart before it succeeds would restore older state.
 	SavePending bool `json:"save_pending,omitempty"`
@@ -1272,6 +1283,7 @@ func (d *Daemon) Status(ctx context.Context) Status {
 	}
 	st.Firewall = d.planOn && !d.planPending && !d.planDetachPending && !d.dependenciesPending && d.opt.Firewall.Healthy(ctx, d.plan)
 	st.SavePending = d.unsaved != nil
+	st.ConfigRevision = d.cfg.Revision
 	st.GeoIP = d.geoInfoLocked()
 	st.ConnCountries = d.geo.conns
 	st.Failover, st.Health = d.failoverInfoLocked()

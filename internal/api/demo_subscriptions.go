@@ -44,6 +44,9 @@ func (d *Demo) demoSubscriptions() map[string]daemon.SubscriptionInfo {
 		if s.Disabled {
 			members = nil
 		}
+		if s.Mode == model.SubscriptionManual && !slices.Contains(members, s.Selected) {
+			members = nil
+		}
 		info := daemon.SubscriptionInfo{
 			Members: members, LastCheck: d.started, LastUpdated: d.started,
 			Userinfo: &subscription.Userinfo{
@@ -56,7 +59,7 @@ func (d *Demo) demoSubscriptions() map[string]daemon.SubscriptionInfo {
 			info.Active = model.TargetBlock
 		} else {
 			info.Active = members[0]
-			if s.Mode == model.SubscriptionManual && slices.Contains(members, s.Selected) {
+			if s.Mode == model.SubscriptionManual {
 				info.Active = s.Selected
 			}
 		}

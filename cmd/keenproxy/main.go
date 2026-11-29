@@ -227,7 +227,7 @@ func serveAPI(ctx context.Context, cfg *model.Config, d api.Daemon, updates *upd
 		return fmt.Errorf("token: %w", err)
 	}
 	if created {
-		log.Info("web interface login token created", "file", cfg.API.TokenFile, "token", token)
+		log.Info("web interface login token created", "file", cfg.API.TokenFile)
 	}
 	srv := &http.Server{
 		Addr:              cfg.API.Listen,

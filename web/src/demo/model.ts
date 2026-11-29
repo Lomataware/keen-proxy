@@ -358,10 +358,12 @@ function status(saved: Config, started: string): Status {
   const active = (saved.connections ?? []).filter(connection => !connection.disabled)
   const subscriptions = Object.fromEntries((saved.subscriptions ?? []).map(s => {
     const members = active.filter(c => c.subscription === s.id).map(c => c.id)
-    const selected = s.mode === 'manual' && s.selected && members.includes(s.selected) ? s.selected : members[0]
+    const exit = s.disabled ? 'block'
+      : s.mode === 'manual' ? (s.selected && members.includes(s.selected) ? s.selected : 'block')
+        : members[0] ?? 'block'
     return [s.id, {
-      active: s.disabled ? 'block' : selected ?? 'block',
-      members: s.disabled || !members.length ? ['block'] : members,
+      active: exit,
+      members: exit === 'block' ? ['block'] : members,
       last_check: started, last_updated: started, pending: false,
       next_check: s.auto_update && !s.disabled ? new Date(Date.now() + (s.refresh_interval ?? 600) * 1000).toISOString() : undefined,
       userinfo: { upload: 12 * 2 ** 30, download: 47 * 2 ** 30, total: 200 * 2 ** 30, expire: Math.floor(Date.now() / 1000) + 30 * 86400 },

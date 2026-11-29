@@ -63,10 +63,9 @@ type Config struct {
 
 	LocalPresets []LocalPreset `yaml:"local_presets,omitempty" json:"local_presets,omitempty"`
 
-	// Revision is runtime state, never persisted: the daemon stamps it on
-	// GET /api/config copies and checks it on PUT so a stale panel draft
-	// cannot roll back a background subscription rotation.
-	Revision uint64 `yaml:"-" json:"revision,omitempty"`
+	// Revision is an opaque runtime token, never persisted. A PUT may omit
+	// it for an unconditional write; panel drafts carry the token from GET.
+	Revision string `yaml:"-" json:"revision,omitempty"`
 }
 
 // maxMemoryLimitMiB is the largest MiB count whose byte size fits in int64.

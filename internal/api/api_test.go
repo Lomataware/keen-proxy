@@ -24,10 +24,10 @@ import (
 )
 
 type fakeDaemon struct {
-	cfg          *model.Config
-	applied      *model.Config
-	applyCalls   int
-	failErr      error
+	cfg             *model.Config
+	applied         *model.Config
+	applyCalls      int
+	failErr         error
 	journals        journal.Set
 	limits          []int
 	pendingApply    string
@@ -212,6 +212,34 @@ func TestPutConfig(t *testing.T) {
 	w = do(t, h, "PUT", "/api/config", body, "secret", lan)
 	if w.Code != http.StatusUnprocessableEntity || !strings.Contains(w.Body.String(), "sing-box") {
 		t.Errorf("apply error: %d %s", w.Code, w.Body)
+	}
+}
+
+func TestPutConfigOpaqueRevision(t *testing.T) {
+	s, d := newServer()
+	h := s.Handler()
+	body := `{"revision":"boot-4:2","groups":[{"name":"g","target":"direct","entries":["example.com"]}]}`
+	w := do(t, h, http.MethodPut, "/api/config", body, "secret", lan)
+	if w.Code != http.StatusOK || d.applied == nil || d.applied.Revision != "boot-4:2" {
+		t.Fatalf("PUT did not forward the exact revision: %d %s", w.Code, w.Body.String())
+	}
+	if w.Header().Get("Cache-Control") != "no-store" {
+		t.Fatal("PUT response contains secrets and must not be stored")
+	}
+	read := do(t, h, http.MethodGet, "/api/config", "", "secret", lan)
+	if read.Code != http.StatusOK || read.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("config GET must not be stored: %d %q", read.Code, read.Header().Get("Cache-Control"))
+	}
+	var version struct {
+		Revision string `json:"revision"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &version); err != nil || version.Revision != "boot-4:2" {
+		t.Fatalf("PUT response did not carry the opaque revision: %s", w.Body.String())
+	}
+	d.failErr = daemon.ErrStaleConfig
+	w = do(t, h, http.MethodPut, "/api/config", body, "secret", lan)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("stale PUT: %d %s", w.Code, w.Body.String())
 	}
 }
 

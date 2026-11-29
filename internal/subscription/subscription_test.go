@@ -30,6 +30,20 @@ func TestParsePlainLinks(t *testing.T) {
 	}
 }
 
+func TestParseLinksRejectsUnsafeXHTTPAllocationRanges(t *testing.T) {
+	const prefix = "vless://11111111-2222-3333-4444-555555555555@example.com:443?type=xhttp"
+	const safe = prefix + "&xPaddingBytes=0-4096&sessionTable=hex&sessionLength=16-256"
+	const post = prefix + "&scMaxEachPostBytes=1048577"
+	const padding = prefix + "&xPaddingBytes=4097"
+	const session = prefix + "&extra=%7B%22sessionTable%22%3A%22hex%22%2C%22sessionLength%22%3A%5B16%2C257%5D%7D"
+	const invalid = prefix + "&xPaddingBytes=100--1"
+	body := strings.Join([]string{padding, session, invalid, post, safe}, "\n")
+	servers, err := Parse([]byte(body))
+	if err != nil || len(servers) != 1 || servers[0].Link != safe {
+		t.Fatalf("expected only the unchanged bounded link, got %v, %v", servers, err)
+	}
+}
+
 func TestParseBase64(t *testing.T) {
 	list := vlessLink + "\n" + trojanLink + "\n"
 	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {

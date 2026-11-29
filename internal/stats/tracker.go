@@ -381,17 +381,17 @@ func (t *Tracker) IdleCountExcluding(members []string) int {
 
 // Retire drops history and host records for a tag once its last flow closes,
 // so credential rotations do not grow tracker memory without bound. It
-// reports whether the tag was removed; a tag with live flows is kept.
+// reports whether retirement is complete, including tags that never had flows.
 func (t *Tracker) Retire(tag string) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.outs[tag] == nil {
+		return true
+	}
 	for c := range t.active {
 		if c.out.tag == tag {
 			return false
 		}
-	}
-	if _, ok := t.outs[tag]; !ok {
-		return false
 	}
 	delete(t.outs, tag)
 	return true
