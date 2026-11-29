@@ -81,3 +81,44 @@ func TestConfigValidationWizardProtocols(t *testing.T) {
 		})
 	}
 }
+
+func TestConfigValidationSubscriptionHysteria2Ports(t *testing.T) {
+	for _, tc := range []struct {
+		name, ports string
+		feed, valid bool
+	}{
+		{"feed with hopping ports", "20000:20003", true, testHasHysteria2},
+		{"feed without endpoint port", "", true, false},
+		{"feed over the port budget", "20000:20256", true, false},
+		{"standalone still needs a base port", "20000:20003", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, d := newServer()
+			out := map[string]any{
+				"type": "hysteria2", "server": "vpn.example.test", "password": "example",
+				"tls": map[string]any{"enabled": true},
+			}
+			if tc.ports != "" {
+				out["server_ports"] = []string{tc.ports}
+			}
+			cn := model.Connection{ID: "one", Type: model.ConnSingBox, Outbound: out}
+			if tc.feed {
+				d.cfg.Subscriptions = []model.Subscription{{ID: "feed", URL: "https://provider.example/sub", Mode: model.SubscriptionAuto}}
+				cn.Subscription = "feed"
+			}
+			d.cfg.Connections = []model.Connection{cn}
+			raw, err := json.Marshal(d.cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := http.StatusUnprocessableEntity
+			if tc.valid {
+				want = http.StatusOK
+			}
+			w := do(t, s.Handler(), "POST", "/api/config/validate", string(raw), "secret", lan)
+			if w.Code != want {
+				t.Fatalf("want %d, got %d: %s", want, w.Code, w.Body.String())
+			}
+		})
+	}
+}

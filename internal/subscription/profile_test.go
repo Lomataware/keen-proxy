@@ -96,7 +96,9 @@ func TestParseJSONStripsUnlistedFields(t *testing.T) {
 	body := `{"outbounds":[
 		{"type":"vless","tag":"n","server":"a.example","server_port":443,"uuid":"11111111-2222-3333-4444-555555555555",
 		 "executable_path":"/tmp/evil","detour":"elsewhere","tls":{"enabled":true,"server_name":"a.example","key_log":"/tmp/keys",
-		 "certificate_path":"/tmp/ca","client_certificate_path":"/tmp/cert","client_key_path":"/tmp/key","certificate_provider":"external"}}
+		 "certificate_path":"/tmp/ca","client_certificate_path":"/tmp/cert","client_key_path":"/tmp/key","certificate_provider":"external",
+		 "certificate_public_key_sha256":"cGlu","client_certificate":"inline-cert","client_key":"inline-key",
+		 "fragment_fallback_delay":"200ms","reality":{"enabled":true,"key_share":"classical"}}}
 	]}`
 	servers, err := Parse([]byte(body))
 	if err != nil {
@@ -117,8 +119,16 @@ func TestParseJSONStripsUnlistedFields(t *testing.T) {
 			t.Errorf("unlisted TLS field %q must be stripped", key)
 		}
 	}
-	if tls["server_name"] != "a.example" {
-		t.Errorf("listed tls field lost: %v", tls)
+	for key, want := range map[string]string{
+		"server_name": "a.example", "fragment_fallback_delay": "200ms",
+		"certificate_public_key_sha256": "cGlu", "client_certificate": "inline-cert", "client_key": "inline-key",
+	} {
+		if tls[key] != want {
+			t.Errorf("listed TLS field %q = %v, want %q", key, tls[key], want)
+		}
+	}
+	if reality, _ := tls["reality"].(map[string]any); reality["key_share"] != "classical" {
+		t.Errorf("REALITY key share lost: %v", reality)
 	}
 }
 
@@ -194,6 +204,82 @@ func TestParseJSONRejectsMalformedEndpoints(t *testing.T) {
 		if _, err := Parse([]byte(`{"outbounds":[` + entry + `]}`)); err == nil {
 			t.Errorf("malformed endpoint accepted: %s", entry)
 		}
+	}
+}
+
+func TestParseJSONHysteriaServerPorts(t *testing.T) {
+	for _, protocol := range []string{"hysteria", "hysteria2"} {
+		for _, tc := range []struct {
+			name, fields string
+			wantPort     int
+		}{
+			{"base port", `"server_port":443`, 443},
+			{"base port with empty list", `"server_port":443,"server_ports":[]`, 443},
+			{"scalar at limit", `"server_ports":"20000:20255"`, 0},
+			{"implicit upper bound", `"server_ports":"65280:"`, 0},
+			{"array with base port", `"server_port":443,"server_ports":["20000:20127","20127:20254"]`, 443},
+		} {
+			t.Run(protocol+"/"+tc.name, func(t *testing.T) {
+				body := `[{"type":"` + protocol + `","server":"a.example",` + tc.fields + `}]`
+				servers, err := Parse([]byte(body))
+				if err != nil || len(servers) != 1 {
+					t.Fatalf("expected one bounded profile, got %v, %v", servers, err)
+				}
+				out := servers[0].Outbound
+				if port, present := out["server_port"]; present != (tc.wantPort != 0) || present && port != tc.wantPort {
+					t.Fatalf("unexpected base port: %v", out)
+				}
+				if strings.Contains(tc.fields, "server_ports") && out["server_ports"] == nil {
+					t.Fatalf("hopping ports lost: %v", out)
+				}
+			})
+		}
+		for _, tc := range []struct {
+			name, ports string
+		}{
+			{"range over limit", `"20000:20256"`},
+			{"overlaps count cumulatively", `["20000:20127","20127:20255"]`},
+			{"implicit upper bound over limit", `"65279:"`},
+			{"empty range string", `""`},
+			{"empty element", `["20000:20010",""]`},
+			{"reversed range", `"20255:20000"`},
+			{"implicit lower bound includes port zero", `":10"`},
+			{"non-range", `"443"`},
+			{"non-string element", `[443]`},
+		} {
+			t.Run(protocol+"/"+tc.name, func(t *testing.T) {
+				body := `[{"type":"` + protocol + `","server":"a.example","server_port":443,"server_ports":` + tc.ports + `}]`
+				if _, err := Parse([]byte(body)); err == nil {
+					t.Fatal("expected invalid hopping profile to be skipped")
+				}
+			})
+		}
+		if _, err := Parse([]byte(`[{"type":"` + protocol + `","server":"a.example","server_ports":[]}]`)); err == nil {
+			t.Fatal("expected a base port when the hopping list is empty")
+		}
+	}
+}
+
+func TestSanitizeOutboundHysteriaTypedServerPorts(t *testing.T) {
+	o := map[string]any{"type": "hysteria2", "server": "a.example", "server_ports": []string{"20000:20255"}}
+	if _, ok := SanitizeOutbound(o); !ok {
+		t.Fatal("bounded in-memory profile rejected")
+	}
+	o["server_ports"] = []string{"20000:20255", "20000:20000"}
+	if _, ok := SanitizeOutbound(o); ok {
+		t.Fatal("in-memory profile exceeded the cumulative limit")
+	}
+}
+
+func TestParseJSONStripsTUICHeartbeat(t *testing.T) {
+	body := `[{"type":"tuic","server":"a.example","server_port":443,"heartbeat":"10s","password":"test"}]`
+	servers, err := Parse([]byte(body))
+	if err != nil || len(servers) != 1 {
+		t.Fatalf("expected the TUIC profile, got %v, %v", servers, err)
+	}
+	out := servers[0].Outbound
+	if _, present := out["heartbeat"]; present || out["password"] != "test" {
+		t.Fatalf("unexpected sanitized TUIC options: %v", out)
 	}
 }
 

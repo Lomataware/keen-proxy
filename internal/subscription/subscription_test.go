@@ -44,6 +44,28 @@ func TestParseLinksRejectsUnsafeXHTTPAllocationRanges(t *testing.T) {
 	}
 }
 
+func TestParseLinksHysteria2ServerPorts(t *testing.T) {
+	const prefix = "hysteria2://test@a.example:"
+	const valid = prefix + "20000-20127,20127-20254"
+	const implicitUpperBound = prefix + "65280-"
+	const base = prefix + "443"
+	body := strings.Join([]string{
+		prefix + "20000-20256",
+		prefix + "20000-20127,20127-20255",
+		prefix + "20255-20000",
+		valid, implicitUpperBound, base,
+	}, "\n")
+	servers, err := Parse([]byte(body))
+	if err != nil || len(servers) != 3 {
+		t.Fatalf("expected the two bounded hopping links and the base link, got %v, %v", servers, err)
+	}
+	for i, want := range []string{valid, implicitUpperBound, base} {
+		if servers[i].Link != want {
+			t.Errorf("link %d = %q, want %q", i, servers[i].Link, want)
+		}
+	}
+}
+
 func TestParseBase64(t *testing.T) {
 	list := vlessLink + "\n" + trojanLink + "\n"
 	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {

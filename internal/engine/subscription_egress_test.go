@@ -15,6 +15,39 @@ import (
 	"github.com/sagernet/sing/service"
 )
 
+func TestSubscriptionEgressRegistryRejectsLocalDestination(t *testing.T) {
+	e := &Engine{}
+	t.Cleanup(func() { e.Close() })
+	_, err := e.Apply([]byte(`{
+		"log":{"disabled":true},
+		"outbounds":[{"type":"subscription-egress","tag":"guard"}]
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, ctx, ok := e.Outbound("guard")
+	if !ok {
+		t.Fatal("missing subscription egress")
+	}
+	dst := M.SocksaddrFrom(netip.MustParseAddr("127.0.0.1"), 443)
+	for _, network := range []string{"tcp", "udp"} {
+		conn, err := out.DialContext(ctx, network, dst)
+		if conn != nil {
+			conn.Close()
+		}
+		if !errors.Is(err, errSubscriptionDestination) {
+			t.Errorf("%s loopback: got %v, want the destination policy error", network, err)
+		}
+	}
+	packets, err := out.ListenPacket(ctx, dst)
+	if packets != nil {
+		packets.Close()
+	}
+	if !errors.Is(err, errSubscriptionDestination) {
+		t.Errorf("packet listener loopback: got %v, want the destination policy error", err)
+	}
+}
+
 func TestSubscriptionEgressChecksEveryResolvedDial(t *testing.T) {
 	privateIP := netip.MustParseAddr("192.168.1.2")
 	public := M.SocksaddrFrom(netip.MustParseAddr("8.8.8.8"), 443)

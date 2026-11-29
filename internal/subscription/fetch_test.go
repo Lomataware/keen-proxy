@@ -223,7 +223,7 @@ func TestDialFeedResolvesOnceAndDialsOnlyCheckedIPs(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		host      string
-		origin    netip.Addr
+		origin    netip.AddrPort
 		resolved  []netip.Addr
 		wantDials []string
 		wantErr   error
@@ -240,7 +240,7 @@ func TestDialFeedResolvesOnceAndDialsOnlyCheckedIPs(t *testing.T) {
 		},
 		{
 			name: "local exception does not carry over to a hostname", host: "feed.example",
-			origin:   netip.MustParseAddr("10.0.0.1"),
+			origin:   netip.MustParseAddrPort("10.0.0.1:443"),
 			resolved: []netip.Addr{netip.MustParseAddr("10.0.0.1")},
 			wantErr:  errFeedDestination,
 		},
@@ -305,7 +305,7 @@ func TestDialFeedTriesNextAddressAfterAttemptDeadline(t *testing.T) {
 				return nil, nil
 			}
 		}
-		conn, err := dialFeed(ctx, "tcp", "feed.example:443", netip.Addr{}, lookup, dial)
+		conn, err := dialFeed(ctx, "tcp", "feed.example:443", netip.AddrPort{}, lookup, dial)
 		if err != nil || conn != wantConn {
 			t.Fatalf("fallback failed: conn = %v, err = %v", conn, err)
 		}
@@ -314,22 +314,23 @@ func TestDialFeedTriesNextAddressAfterAttemptDeadline(t *testing.T) {
 
 func TestDialFeedLiteralLocalException(t *testing.T) {
 	for _, tc := range []struct {
-		origin, target string
-		allowed        bool
+		origin, target, port string
+		allowed              bool
 	}{
-		{"127.0.0.1", "127.0.0.1", true},
-		{"127.0.0.1", "::ffff:127.0.0.1", true},
-		{"127.0.0.1", "127.0.0.2", false},
-		{"8.8.8.8", "10.0.0.1", false},
-		{"10.0.0.1", "100.64.0.1", false},
-		{"10.0.0.1", "8.8.8.8", true},
-		{"100.64.0.1", "100.64.0.1", true},
-		{"0.0.0.0", "0.0.0.0", false},
-		{"fe80::1%eth0", "fe80::1%eth0", true},
-		{"fe80::1%eth0", "fe80::1%eth1", false},
+		{"127.0.0.1", "127.0.0.1", "443", true},
+		{"127.0.0.1", "127.0.0.1", "80", false},
+		{"127.0.0.1", "::ffff:127.0.0.1", "443", true},
+		{"127.0.0.1", "127.0.0.2", "443", false},
+		{"8.8.8.8", "10.0.0.1", "443", false},
+		{"10.0.0.1", "100.64.0.1", "443", false},
+		{"10.0.0.1", "8.8.8.8", "443", true},
+		{"100.64.0.1", "100.64.0.1", "443", true},
+		{"0.0.0.0", "0.0.0.0", "443", false},
+		{"fe80::1%eth0", "fe80::1%eth0", "443", true},
+		{"fe80::1%eth0", "fe80::1%eth1", "443", false},
 	} {
-		t.Run(tc.origin+"/"+tc.target, func(t *testing.T) {
-			target := net.JoinHostPort(tc.target, "443")
+		t.Run(tc.origin+"/"+net.JoinHostPort(tc.target, tc.port), func(t *testing.T) {
+			target := net.JoinHostPort(tc.target, tc.port)
 			lookup := func(context.Context, string, string) ([]netip.Addr, error) {
 				t.Fatal("resolved a literal IP")
 				return nil, nil
@@ -342,7 +343,7 @@ func TestDialFeedLiteralLocalException(t *testing.T) {
 				dialed = true
 				return nil, nil
 			}
-			_, err := dialFeed(t.Context(), "tcp", target, netip.MustParseAddr(tc.origin), lookup, dial)
+			_, err := dialFeed(t.Context(), "tcp", target, netip.MustParseAddrPort(net.JoinHostPort(tc.origin, "443")), lookup, dial)
 			if dialed != tc.allowed || (tc.allowed && err != nil) || (!tc.allowed && !errors.Is(err, errFeedDestination)) {
 				t.Fatalf("dialed = %v, error = %v, want allowed = %v", dialed, err, tc.allowed)
 			}
@@ -351,13 +352,13 @@ func TestDialFeedLiteralLocalException(t *testing.T) {
 }
 
 func TestFeedTransportIsIsolatedAndDoesNotProxy(t *testing.T) {
-	local := newFeedClient(netip.MustParseAddr("127.0.0.1"))
-	public := newFeedClient(netip.Addr{})
-	if local.Transport == public.Transport {
+	local := newFeedClient(&url.URL{Scheme: "http", Host: "127.0.0.1"}).Transport.(*localFeedTransport)
+	public := newFeedClient(&url.URL{Scheme: "https", Host: "feed.example"}).Transport.(*http.Transport)
+	if local.local == local.public || local.public == public {
 		t.Fatal("different feed policies share a connection pool")
 	}
-	for _, client := range []*http.Client{local, public} {
-		if client.Transport.(*http.Transport).Proxy != nil {
+	for _, transport := range []*http.Transport{local.local, local.public, public} {
+		if transport.Proxy != nil {
 			t.Fatal("a proxy could bypass checked dialing")
 		}
 	}

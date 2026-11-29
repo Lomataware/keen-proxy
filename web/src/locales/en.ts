@@ -440,7 +440,7 @@ const en: Messages = {
     confirmApply: 'Applying this update now can interrupt active connections.',
     staleEdit: 'The configuration changed while this dialog was open. Reopen it to edit the current subscription.',
     pending: 'Update downloaded; waiting for active connections to finish so calls and chats are not interrupted.',
-    staleRevision: 'The pending list changed since the panel loaded. Review the current update and apply it again.',
+    staleRevision: 'The configuration or pending update changed while this dialog was open. Review the current update and try again.',
     manualBlocked: 'No server is selected or the selected server is unavailable. Choose a server to resume traffic.',
     lastCheck: 'Checked: {time}',
     nextCheck: 'next check: {time}',

@@ -142,7 +142,7 @@ func TestAppliedButUnsavedRetriesPersistence(t *testing.T) {
 	st := d.subStateLocked("feed")
 	st.pending = &pendingSubscriptionUpdate{servers: parseServers(t, linkA), reason: "manual", revision: "pending"}
 	stale := d.Config()
-	if err := d.ApplyPendingSubscription(t.Context(), "feed", "pending"); !errors.Is(err, errConfigNotSaved) {
+	if err := d.ApplyPendingSubscription(t.Context(), "feed", stale.Revision, "pending"); !errors.Is(err, errConfigNotSaved) {
 		t.Fatalf("YAML write failure must surface after committing the update: %v", err)
 	}
 	applied := d.Config()
@@ -437,8 +437,48 @@ func TestPendingRevisionChangesWithSourceAndRestaging(t *testing.T) {
 	if pending == "" || pending == second {
 		t.Fatalf("replacement source should stage a new token, got %q", pending)
 	}
-	if err := d.ApplyPendingSubscription(t.Context(), "feed", second); !errors.Is(err, ErrStaleRevision) {
+	if err := d.ApplyPendingSubscription(t.Context(), "feed", next.Revision, second); !errors.Is(err, ErrStaleRevision) {
 		t.Fatalf("old source token authorized the new source: %v", err)
+	}
+}
+
+func TestForceConfirmationRejectsUnrelatedConfigChange(t *testing.T) {
+	holdMemoryLimit(t)
+	d := newMemoryDaemon(t, filepath.Join(t.TempDir(), "config.yaml"), &gateRunner{})
+	t.Cleanup(d.shutdown)
+	cfg := quietConfig(t)
+	cfg.Subscriptions = []model.Subscription{{ID: "feed", URL: "https://provider.example/sub", Mode: model.SubscriptionAuto}}
+	cfg, _ = stageRefreshedConfig(cfg, "feed", parseServers(t, linkB))
+	if err := d.Apply(t.Context(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	st := d.subStateLocked("feed")
+	st.pending = &pendingSubscriptionUpdate{servers: parseServers(t, linkA), reason: "manual", revision: d.nextRevisionLocked()}
+	confirmed := d.Status(t.Context())
+	pending := confirmed.Subscriptions["feed"].PendingRevision
+	if confirmed.ConfigRevision == "" || pending == "" {
+		t.Fatal("missing confirmation revisions")
+	}
+
+	next := d.Config()
+	next.API.NoTokenFrom = []string{"192.0.2.0/24"}
+	if err := d.Apply(t.Context(), next); err != nil {
+		t.Fatal(err)
+	}
+	if current := d.Status(t.Context()); current.ConfigRevision == confirmed.ConfigRevision || current.Subscriptions["feed"].PendingRevision != pending {
+		t.Fatal("unrelated edit must change only the config token")
+	}
+	if err := d.ApplyPendingSubscription(t.Context(), "feed", confirmed.ConfigRevision, pending); !errors.Is(err, ErrStaleRevision) {
+		t.Fatalf("old config authorized a forced apply: %v", err)
+	}
+	if len(d.cfg.Connections) != 1 || d.cfg.Connections[0].Link != linkB || st.pending == nil {
+		t.Fatal("stale confirmation changed the working or pending list")
+	}
+	if err := d.ApplyPendingSubscription(t.Context(), "feed", next.Revision, pending); err != nil {
+		t.Fatalf("fresh confirmation rejected: %v", err)
+	}
+	if len(d.cfg.Connections) != 1 || d.cfg.Connections[0].Link != linkA || st.pending != nil || len(d.cfg.API.NoTokenFrom) != 1 {
+		t.Fatal("forced apply did not preserve the unrelated configuration change")
 	}
 }
 
@@ -541,5 +581,42 @@ func TestIdenticalFetchHonorsApplyBackoff(t *testing.T) {
 	}
 	if st.nextApplyRetry != retry || st.pending != pending || st.applyFailures != 1 {
 		t.Fatal("re-fetching identical content consumed an extra apply attempt")
+	}
+}
+
+func TestFirstListStagedWithoutAutoUpdateDoesNotRefetch(t *testing.T) {
+	holdMemoryLimit(t)
+	var fetches atomic.Int32
+	feed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fetches.Add(1)
+		_, _ = w.Write([]byte(linkA))
+	}))
+	t.Cleanup(feed.Close)
+	d := newMemoryDaemon(t, filepath.Join(t.TempDir(), "config.yaml"), &gateRunner{})
+	t.Cleanup(d.shutdown)
+	cfg := quietConfig(t)
+	cfg.Subscriptions = []model.Subscription{{ID: "feed", URL: feed.URL, Mode: model.SubscriptionAuto}}
+	if err := d.Apply(t.Context(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	client, inbound := net.Pipe()
+	defer client.Close()
+	meta := adapter.InboundContext{Destination: M.SocksaddrFrom(netip.MustParseAddr("198.51.100.7"), 443)}
+	flow := d.stats.RoutedConnection(t.Context(), inbound, meta, nil, tagOutbound{tag: model.TargetDirect})
+	defer flow.Close()
+
+	d.subscriptionTick(t.Context())
+	pending := d.Status(t.Context()).Subscriptions["feed"].PendingRevision
+	if pending == "" || fetches.Load() != 1 {
+		t.Fatal("first fetch must stage the initial list while traffic is active")
+	}
+	d.subscriptionTick(t.Context())
+	if got := d.Status(t.Context()).Subscriptions["feed"].PendingRevision; got != pending || fetches.Load() != 1 {
+		t.Fatal("the staged first list was fetched again without auto-update")
+	}
+	_ = flow.Close()
+	d.subscriptionTick(t.Context())
+	if st := d.Status(t.Context()).Subscriptions["feed"]; st.Pending || st.Error != "" || fetches.Load() != 1 || len(d.cfg.SubscriptionMembers("feed")) != 1 {
+		t.Fatalf("idle retry must apply the first list without refetching: %+v", st)
 	}
 }

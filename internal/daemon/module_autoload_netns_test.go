@@ -77,13 +77,15 @@ func TestEnrolledTProxyRollbackPreservesExistingPolicyRoute(t *testing.T) {
 	if err != nil || blocked != nil {
 		t.Fatalf("REDIRECT startup: blocked=%t, err=%v", blocked != nil, err)
 	}
-	redirect := d.Config()
-	tproxy := redirect.Clone()
-	tproxy.Intercept.Mode = model.InterceptTProxy
+	applyMode := func(mode model.InterceptMode) error {
+		cfg := d.Config()
+		cfg.Intercept.Mode = mode
+		return d.Apply(ctx, cfg)
+	}
 	checkConflict := func(description string) {
 		t.Helper()
 		rules := ip("-4", "rule", "show")
-		if err := d.Apply(ctx, tproxy); err == nil || !strings.Contains(err.Error(), "conflicting policy rule") {
+		if err := applyMode(model.InterceptTProxy); err == nil || !strings.Contains(err.Error(), "conflicting policy rule") {
 			t.Fatalf("TPROXY accepted %s: %v", description, err)
 		}
 		if status := d.Status(ctx); status.Mode != string(model.InterceptRedirect) || !status.Firewall {
@@ -115,25 +117,25 @@ func TestEnrolledTProxyRollbackPreservesExistingPolicyRoute(t *testing.T) {
 		t.Fatalf("remove terminal policy rule: %v", err)
 	}
 
-	if err := d.Apply(ctx, tproxy); err != nil {
+	if err := applyMode(model.InterceptTProxy); err != nil {
 		t.Fatalf("first switch to TPROXY: %v", err)
 	}
 	checkRouting("first TPROXY apply")
 
 	attempts := runner.attempts
 	runner.onRestore = func() { runner.fail = runner.attempts == attempts }
-	if err := d.Apply(ctx, redirect); err == nil || !strings.Contains(err.Error(), "jump insertion failed") {
+	if err := applyMode(model.InterceptRedirect); err == nil || !strings.Contains(err.Error(), "jump insertion failed") {
 		t.Fatalf("wanted firewall failure on REDIRECT switch, got %v", err)
 	}
 	if status := d.Status(ctx); status.Mode != string(model.InterceptTProxy) || !status.Firewall {
 		t.Fatalf("rollback did not restore TPROXY: mode=%s firewall=%t", status.Mode, status.Firewall)
 	}
 	checkRouting("rollback to TPROXY")
-	if err := d.Apply(ctx, redirect); err != nil {
+	if err := applyMode(model.InterceptRedirect); err != nil {
 		t.Fatalf("switch to REDIRECT: %v", err)
 	}
 	checkRouting("switch to REDIRECT")
-	if err := d.Apply(ctx, tproxy); err != nil {
+	if err := applyMode(model.InterceptTProxy); err != nil {
 		t.Fatalf("switch back to TPROXY: %v", err)
 	}
 	stop()

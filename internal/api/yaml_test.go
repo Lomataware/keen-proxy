@@ -254,7 +254,7 @@ func TestLargeLocalPresetConfigEndpoints(t *testing.T) {
 	}
 
 	body := encode(draft)
-	if len(body) <= 2<<20 || len(body) > maxConfigJSONBytes {
+	if len(body) <= 2<<20 || len(body) > daemon.MaxConfigJSONBytes {
 		t.Fatalf("fixture outside large Apply range: %d bytes", len(body))
 	}
 	w := do(t, h, http.MethodPut, "/api/config", body, s.Token, lan)

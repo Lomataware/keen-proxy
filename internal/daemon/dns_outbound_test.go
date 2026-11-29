@@ -79,12 +79,15 @@ func TestEncryptedDNSThroughEngineOutbound(t *testing.T) {
 	cfg.DNS.Upstreams = []string{"https://" + net.JoinHostPort(host, tlsPort) + "/dns-query"}
 	cfg.DNS.Bootstrap = map[string]string{host: "127.0.0.1"}
 	d.live.Store(cfg)
-	raw, _ := json.Marshal(map[string]any{"outbounds": []map[string]any{{"type": "http", "tag": "vpn", "server": "127.0.0.1", "server_port": p}}})
+	raw, _ := json.Marshal(map[string]any{"outbounds": []map[string]any{
+		{"type": "http", "tag": "vpn", "server": "127.0.0.1", "server_port": p},
+		{"type": "selector", "tag": compile.SubscriptionTagPrefix + "feed", "outbounds": []string{"vpn"}},
+	}})
 	if _, err := d.eng.Apply(raw); err != nil {
 		t.Fatal(err)
 	}
 	defer d.eng.Close()
-	c := d.dnsConfig(cfg.DNS)
+	c := d.dnsConfig(cfg.DNS, cfg)
 	c.TLSRoots = x509.NewCertPool()
 	c.TLSRoots.AddCert(upstream.Certificate())
 	resolver := dnsfront.New(c)
@@ -94,6 +97,20 @@ func TestEncryptedDNSThroughEngineOutbound(t *testing.T) {
 	if r, _ := resolver.ResolveRaw(context.Background(), q); r.Rcode != 0 || connects.Load() != 1 {
 		t.Fatal(r, connects.Load())
 	}
+	// During activation the new frontend must use the newly compiled selector
+	// even before the corresponding configuration is published to d.live.
+	next := cfg.Clone()
+	next.Subscriptions = []model.Subscription{{ID: "feed", URL: "https://provider.example/sub", Mode: model.SubscriptionAuto}}
+	next.Connections[0].Subscription = "feed"
+	next.DNS.Connection = "feed"
+	subDNS := d.dnsConfig(next.DNS, next)
+	subDNS.TLSRoots = c.TLSRoots
+	subResolver := dnsfront.New(subDNS)
+	defer subResolver.CloseIdle()
+	if r, _ := subResolver.ResolveRaw(t.Context(), q); r.Rcode != dns.RcodeSuccess || connects.Load() != 2 {
+		t.Fatalf("new DNS frontend did not use its subscription selector: %v, proxy connects=%d", r, connects.Load())
+	}
+	subResolver.CloseIdle()
 	// With the same bootstrap destination reachable directly, a dead proxy still
 	// must cause strict failure, proving it cannot silently dial the destination.
 	ln.Close()
@@ -122,12 +139,12 @@ func TestEncryptedDNSThroughEngineOutbound(t *testing.T) {
 		t.Fatal(err)
 	}
 	resolver.CloseIdle()
-	c = d.dnsConfig(cfg.DNS)
+	c = d.dnsConfig(cfg.DNS, cfg)
 	c.TLSRoots = x509.NewCertPool()
 	c.TLSRoots.AddCert(upstream.Certificate())
 	resolver = dnsfront.New(c)
 	defer resolver.CloseIdle()
-	if r, _ := resolver.ResolveRaw(context.Background(), q); r.Rcode != dns.RcodeServerFailure || connects.Load() != 1 {
+	if r, _ := resolver.ResolveRaw(context.Background(), q); r.Rcode != dns.RcodeServerFailure || connects.Load() != 2 {
 		t.Fatal("strict bypassed disabled outbound", r, connects.Load())
 	}
 }

@@ -31,7 +31,7 @@ var proxyFields = map[string][]string{
 	},
 	"tuic": {
 		"uuid", "password", "congestion_control", "udp_relay_mode", "udp_over_stream",
-		"zero_rtt_handshake", "heartbeat",
+		"zero_rtt_handshake",
 	},
 	"anytls":    {"password", "idle_session_check_interval", "idle_session_timeout", "min_idle_session"},
 	"shadowtls": {"password", "version"},
@@ -48,13 +48,14 @@ var sharedProxyFields = []string{
 
 var tlsFields = []string{
 	"enabled", "server_name", "insecure", "alpn", "min_version", "max_version",
-	"cipher_suites", "curve_preferences", "certificate", "ech", "fragment",
+	"cipher_suites", "curve_preferences", "certificate", "certificate_public_key_sha256",
+	"client_certificate", "client_key", "ech", "fragment", "fragment_fallback_delay",
 	"record_fragment", "disable_sni", "utls", "reality",
 }
 
 var utlsFields = []string{"enabled", "fingerprint"}
 
-var realityFields = []string{"enabled", "public_key", "short_id"}
+var realityFields = []string{"enabled", "public_key", "short_id", "key_share"}
 
 // echFields keeps inline ECH configs only. config_path makes the engine read a
 // provider-selected local file with daemon privileges, so it is never accepted.
@@ -106,11 +107,31 @@ func SanitizeOutbound(o map[string]any) (map[string]any, bool) {
 	if host == "" {
 		return nil, false
 	}
-	port, ok := portNumber(o["server_port"])
-	if !ok {
+	basePort, hasBasePort := o["server_port"]
+	port, validPort := portNumber(basePort)
+	if hasBasePort && !validPort {
 		return nil, false
 	}
-	out := map[string]any{"type": typ, "server": host, "server_port": port}
+	ports, hasPorts := o["server_ports"]
+	if typ == "hysteria" || typ == "hysteria2" {
+		switch p := ports.(type) {
+		case nil:
+			hasPorts = false
+		case []string:
+			hasPorts = len(p) != 0
+		case []any:
+			hasPorts = len(p) != 0
+		}
+		if hasPorts && !ValidHysteriaServerPorts(ports) || !hasPorts && !validPort {
+			return nil, false
+		}
+	} else if !validPort {
+		return nil, false
+	}
+	out := map[string]any{"type": typ, "server": host}
+	if validPort {
+		out["server_port"] = port
+	}
 	allowed := make(map[string]bool, len(fields)+len(sharedProxyFields))
 	for _, f := range fields {
 		allowed[f] = true
@@ -219,8 +240,61 @@ func sanitizeTransport(val any) (map[string]any, bool) {
 // ValidLinkOutbound checks resource limits on an outbound parsed from a
 // subscription link, without applying the raw JSON field allowlist to it.
 func ValidLinkOutbound(o map[string]any) bool {
+	switch o["type"] {
+	case "hysteria", "hysteria2":
+		if ports, present := o["server_ports"]; present && !ValidHysteriaServerPorts(ports) {
+			return false
+		}
+	}
 	transport, _ := o["transport"].(map[string]any)
 	return validSubscriptionXHTTP(transport)
+}
+
+// ValidHysteriaServerPorts checks a subscription's nonempty Hysteria or Hysteria2
+// server_ports value (a string or list of strings) without expanding its ranges.
+// Both clients count overlaps, so MaxServers members can contribute at most
+// 65,536 hopping ports per subscription.
+func ValidHysteriaServerPorts(value any) bool {
+	const maxPorts = 256
+	remaining := maxPorts
+	addRange := func(s string) bool {
+		lo, hi, ok := strings.Cut(s, ":")
+		if !ok {
+			return false
+		}
+		first, err := strconv.ParseUint(lo, 10, 16)
+		if err != nil || first == 0 {
+			return false
+		}
+		last := uint64(65535) // Native syntax permits an omitted upper bound.
+		if hi != "" {
+			last, err = strconv.ParseUint(hi, 10, 16)
+			if err != nil || last < first {
+				return false
+			}
+		}
+		count := int(last - first + 1)
+		remaining -= count
+		return remaining >= 0
+	}
+	switch ports := value.(type) {
+	case string:
+		return addRange(ports)
+	case []string: // Parsed links and in-memory profiles.
+		for _, port := range ports {
+			if !addRange(port) {
+				return false
+			}
+		}
+	case []any: // Decoded JSON and YAML profiles.
+		for _, item := range ports {
+			port, ok := item.(string)
+			if !ok || !addRange(port) {
+				return false
+			}
+		}
+	}
+	return remaining < maxPorts
 }
 
 // XHTTP allocates padding per request and session IDs per connection, and
@@ -268,7 +342,7 @@ func validSubscriptionXHTTP(m map[string]any) bool {
 	return true
 }
 
-// portNumber accepts JSON numbers and numeric strings in the valid range.
+// portNumber accepts decoded and in-memory integers in the valid range.
 func portNumber(v any) (int, bool) {
 	var n float64
 	switch x := v.(type) {

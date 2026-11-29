@@ -73,3 +73,13 @@ func TestSubscriptionMemberRejectsUnrestrictedOutbound(t *testing.T) {
 		t.Fatal("unrestricted subscription proxy accepted")
 	}
 }
+
+func TestSubscriptionMemberRejectsPersistedPortRangesOverBudget(t *testing.T) {
+	cfg := &model.Config{Connections: []model.Connection{{
+		ID: "feed-member", Type: model.ConnSingBox, Subscription: "feed",
+		Outbound: obj{"type": "hysteria2", "server": "a.example", "server_ports": []string{"20000:20256"}},
+	}}}
+	if _, err := ConnectionValidationConfig(cfg); err == nil {
+		t.Fatal("oversized hopping profile reached the engine")
+	}
+}

@@ -126,7 +126,7 @@ export const api = {
   subscriptionPreview: async (_url: string): Promise<SubscriptionPreview> => { throw new Error('Subscription preview requires the router backend.') },
   subscriptionRefresh: async (_id: string, _force = false) => ({ ok: true }),
   // The demo never stages feed updates, so there is nothing to force-apply.
-  subscriptionApply: async (_id: string): Promise<{ ok: boolean }> => { throw new Error('No pending subscription update.') },
+  subscriptionApply: async (_id: string, _configRevision: string, _pendingRevision: string): Promise<{ ok: boolean }> => { throw new Error('No pending subscription update.') },
   importAmnezia: async (_uri: string): Promise<{ profiles: Connection[] }> => { throw new Error('amnezia_demo_unavailable') },
   stats: async (series = false) => demo.stats(series),
   hosts: async (tag: string, q = '', limit = 200) => {

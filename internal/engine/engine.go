@@ -86,9 +86,10 @@ func (e *Engine) ApplyCtx(callCtx context.Context, config []byte) (bool, error) 
 	if e.box != nil && bytes.Equal(e.current, config) {
 		return false, nil
 	}
-	// A replacement instance starts with admission held until selections are
-	// seeded; the first instance starts normally.
-	state := newInboundState(e.box != nil)
+	// A hook seeds runtime selections. Hold admission until it runs, even
+	// when restoring an instance after a failed replacement left no core.
+	hook := postStartHook(callCtx)
+	state := newInboundState(e.box != nil || hook != nil)
 	ctx, cancel := context.WithCancel(Context(context.Background()))
 	ctx = context.WithValue(ctx, inboundStateKey{}, state)
 	opts, err := decodeOptions(ctx, config)
@@ -125,7 +126,7 @@ func (e *Engine) ApplyCtx(callCtx context.Context, config []byte) (bool, error) 
 		return false, fmt.Errorf("start sing-box: %w", err)
 	}
 	e.ctx, e.cancel, e.box, e.current, e.inbound = ctx, cancel, instance, config, state
-	if hook := postStartHook(callCtx); hook != nil {
+	if hook != nil {
 		hook(e.selectLocked)
 	}
 	if state.held {

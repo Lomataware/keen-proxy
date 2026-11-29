@@ -354,7 +354,11 @@ var errConfigNotSaved = errors.New("configuration applied but not saved")
 
 func (d *Daemon) nextRevisionLocked() string {
 	d.revisionSeq++
-	return d.revisionEpoch + ":" + strconv.FormatUint(d.revisionSeq, 36)
+	return d.revisionToken(d.revisionSeq)
+}
+
+func (d *Daemon) revisionToken(seq uint64) string {
+	return d.revisionEpoch + ":" + strconv.FormatUint(seq, 36)
 }
 
 // Apply validates, applies, and persists configuration. A live commit stamps
@@ -749,26 +753,23 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, to
 		d.dependenciesPending = true
 		return err
 	}
-	// Seed runtime selections before the replacement core admits traffic, so
-	// a restart never routes the first connections through the compiled
-	// default instead of the operator's chosen exit. d.mu is already held.
-	ctx = engine.WithPostStartHook(ctx, func(switchGroup func(string, string) bool) {
-		d.reselectWith(switchGroup)
-	})
-	if restarted, err := d.eng.ApplyCtx(ctx, out.SingBox); err != nil {
+	if restarted, err := d.applyCoreLocked(ctx, out.SingBox); err != nil {
 		d.dependenciesPending = true
 		return err
 	} else if restarted && prev != nil && d.startupBlocked == nil {
 		d.coreRestarted = true
 		d.log.Info("sing-box core restarted with new configuration")
+	} else if !restarted {
+		// A manual pick may change even when the compiled bytes do not.
+		d.reselectLocked()
 	}
 	d.dependenciesPending = false
-	d.reselectLocked()
 	d.filters.Configure(cfg.Filters)
 
 	if d.dns == nil || prev == nil || d.rollbackPending != nil ||
 		(len(prev.LAN.AdditionalInterfaces) != 0) != (len(cfg.LAN.AdditionalInterfaces) != 0) ||
-		dnsFrontendChanged(prev.DNS, cfg.DNS) || dnsGroupsChanged(prev.Groups, cfg.Groups) {
+		dnsFrontendChanged(prev.DNS, cfg.DNS) || dnsGroupsChanged(prev.Groups, cfg.Groups) ||
+		(cfg.DNS.Route == "connection" && dnsOutboundPrefix(prev, cfg.DNS.Connection) != dnsOutboundPrefix(cfg, cfg.DNS.Connection)) {
 		if d.dns != nil {
 			d.dns.Close()
 			d.dns = nil
@@ -815,6 +816,12 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, to
 	}
 	applied = true
 	return nil
+}
+
+// Every core start, including recovery and watchdog updates, must seed runtime
+// selections before admitting traffic. The caller holds d.mu.
+func (d *Daemon) applyCoreLocked(ctx context.Context, raw []byte) (bool, error) {
+	return d.eng.ApplyCtx(engine.WithPostStartHook(ctx, d.reselectWith), raw)
 }
 
 // dnsFrontendChanged ignores the firewall-only source exemptions.
@@ -922,7 +929,7 @@ func (d *Daemon) startDNS() error {
 		}
 	}
 	m := lists.New(blocks)
-	cfg := d.dnsConfig(d.cfg.DNS)
+	cfg := d.dnsConfig(d.cfg.DNS, d.cfg)
 	cfg.IPv4Only = len(d.cfg.LAN.AdditionalInterfaces) != 0
 	cfg.Observe = d.observeDomain
 	cfg.DropAAAA = true
@@ -1000,11 +1007,10 @@ func (d *Daemon) watch(ctx context.Context) {
 		}
 		// Client addresses live in watched rule-set files, so sing-box can
 		// pick up changes without restarting.
-		if restarted, err := d.eng.Apply(out.SingBox); err != nil {
+		if restarted, err := d.applyCoreLocked(ctx, out.SingBox); err != nil {
 			d.log.Error("restart sing-box", "err", err)
 		} else if restarted {
 			d.log.Warn("sing-box configuration changed after address updates, core restarted")
-			d.reselectLocked()
 		}
 		d.plan = out.Plan
 		if !d.planPending {
@@ -1075,7 +1081,7 @@ func (d *Daemon) refreshTopologyLocked(ctx context.Context) (netfilter.Topology,
 		d.discardUnsafePlanLocked(ctx)
 		return netfilter.Topology{}, false
 	}
-	if restarted, err := d.eng.Apply(out.SingBox); err != nil {
+	if restarted, err := d.applyCoreLocked(ctx, out.SingBox); err != nil {
 		d.neighbors = previousNeighbors
 		d.dependenciesPending = true
 		d.log.Error("restart sing-box after topology change", "err", err)
@@ -1083,7 +1089,6 @@ func (d *Daemon) refreshTopologyLocked(ctx context.Context) (netfilter.Topology,
 		return netfilter.Topology{}, false
 	} else if restarted {
 		d.log.Warn("sing-box configuration changed after topology update, core restarted")
-		d.reselectLocked()
 	}
 	d.dependenciesPending = false
 	d.plan = out.Plan

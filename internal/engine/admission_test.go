@@ -120,32 +120,39 @@ func TestGatedSwapDeferralResumesAdmission(t *testing.T) {
 	}
 }
 
-// A post-start hook seeds selections before the replacement core admits its
-// first connection.
+// A hook must seed selections before either a replacement or a restored core
+// (whose predecessor failed and left the engine empty) admits traffic.
 func TestPostStartHookRunsBeforeAdmission(t *testing.T) {
-	port := freePort(t)
-	addr := fmt.Sprintf("127.0.0.1:%d", port)
-	e := &Engine{}
-	if _, err := e.Apply(redirectConfig(port, "")); err != nil {
-		t.Fatal(err)
-	}
-	defer e.Close()
-	hookRan := false
-	var dialDuringHook bool
-	hook := func(switchGroup func(string, string) bool) {
-		hookRan = true
-		dialDuringHook = dialOK(addr)
-	}
-	if _, err := e.ApplyCtx(WithPostStartHook(context.Background(), hook), redirectConfig(port, `,"dns":{"servers":[{"type":"local","tag":"d"}]}`)); err != nil {
-		t.Fatal(err)
-	}
-	if !hookRan {
-		t.Fatal("post-start hook did not run")
-	}
-	if dialDuringHook {
-		t.Error("traffic must not be admitted before the post-start hook completes")
-	}
-	if !dialOK(addr) {
-		t.Error("admission must resume after the hook")
+	for _, running := range []bool{false, true} {
+		name := "empty engine"
+		if running {
+			name = "replacement"
+		}
+		t.Run(name, func(t *testing.T) {
+			port := freePort(t)
+			addr := fmt.Sprintf("127.0.0.1:%d", port)
+			e := &Engine{}
+			defer e.Close()
+			if running {
+				if _, err := e.Apply(redirectConfig(port, "")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			hookRan := false
+			var dialDuringHook bool
+			hook := func(func(string, string) bool) {
+				hookRan = true
+				dialDuringHook = dialOK(addr)
+			}
+			if _, err := e.ApplyCtx(WithPostStartHook(context.Background(), hook), redirectConfig(port, `,"dns":{"servers":[{"type":"local","tag":"d"}]}`)); err != nil {
+				t.Fatal(err)
+			}
+			if !hookRan || dialDuringHook {
+				t.Fatalf("admission must wait for the hook, ran = %v, dialed = %v", hookRan, dialDuringHook)
+			}
+			if !dialOK(addr) {
+				t.Error("admission must resume after the hook")
+			}
+		})
 	}
 }

@@ -183,34 +183,34 @@ async function refresh(s: Subscription) {
     busy.value[s.id] = false
   }
 }
-// Apply the staged revision without re-downloading: the provider may be
-// unreachable now, and a newer revision must not slip in unreviewed. The
-// revision binds the confirmation to exactly the list the panel displayed.
-function canApplyNow(s: Subscription, revision = info(s)?.pending_revision): revision is string {
-  return !!revision && !busy.value[s.id] && !store.state.applying && !store.dirty.value &&
-    !!cfg.value.revision && cfg.value.revision === status.value?.config_revision &&
-    revision === info(s)?.pending_revision
+// Bind the confirmation to both snapshots shown when opening the dialog.
+// Apply the staged list without re-downloading from the provider.
+function canApplyNow(s: Subscription, configRevision = cfg.value?.revision, pendingRevision = info(s)?.pending_revision) {
+  return !!configRevision && !!pendingRevision && !busy.value[s.id] && !store.state.applying && !store.dirty.value &&
+    configRevision === cfg.value?.revision && configRevision === status.value?.config_revision &&
+    pendingRevision === info(s)?.pending_revision
 }
 function confirmApplyNow(s: Subscription) {
-  const revision = info(s)?.pending_revision
-  if (!canApplyNow(s, revision)) return
+  const configRevision = cfg.value?.revision
+  const pendingRevision = info(s)?.pending_revision
+  if (!configRevision || !pendingRevision || !canApplyNow(s, configRevision, pendingRevision)) return
   dialog.warning({
     title: t('subs.applyNow'),
     content: t('subs.confirmApply'),
     positiveText: t('subs.applyNow'),
     negativeText: t('common.cancel'),
-    onPositiveClick: () => applyNow(s, revision),
+    onPositiveClick: () => applyNow(s, configRevision, pendingRevision),
   })
 }
-async function applyNow(s: Subscription, revision: string) {
-  if (!canApplyNow(s, revision)) {
+async function applyNow(s: Subscription, configRevision: string, pendingRevision: string) {
+  if (!canApplyNow(s, configRevision, pendingRevision)) {
     message.error(t('subs.staleRevision'))
     await store.refreshStatus().catch(() => {})
     return
   }
   busy.value[s.id] = true
   try {
-    await api.subscriptionApply(s.id, revision)
+    await api.subscriptionApply(s.id, configRevision, pendingRevision)
     await store.load()
     await store.refreshStatus().catch(() => {})
     message.success(t('subs.refreshed'))

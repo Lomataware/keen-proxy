@@ -42,8 +42,6 @@ import (
 
 const cookieName = "keenproxy_token"
 
-const maxConfigJSONBytes = 8 << 20
-
 // Daemon defines the daemon capabilities used by the API and its test doubles.
 type Daemon interface {
 	Domains() daemon.DomainStatus
@@ -54,8 +52,8 @@ type Daemon interface {
 	// idle window unless applied through the revision-checked override.
 	RefreshSubscription(ctx context.Context, id string) error
 	// ApplyPendingSubscription applies the staged server list immediately
-	// without re-downloading the feed, only for the displayed revision.
-	ApplyPendingSubscription(ctx context.Context, id, revision string) error
+	// without re-downloading the feed, only for the displayed config and list.
+	ApplyPendingSubscription(ctx context.Context, id, configRevision, pendingRevision string) error
 	Status(ctx context.Context) daemon.Status
 	Devices() []daemon.Device
 	Stats(withSeries bool) stats.Snapshot
@@ -287,7 +285,7 @@ func (s *Server) getConfig(w http.ResponseWriter, r *http.Request) {
 // decodeConfig parses a size-bounded JSON configuration and applies model defaults.
 func decodeConfig(w http.ResponseWriter, r *http.Request) (*model.Config, error) {
 	var cfg *model.Config
-	if err := decodeJSONRequest(w, r, maxConfigJSONBytes, &cfg); err != nil {
+	if err := decodeJSONRequest(w, r, daemon.MaxConfigJSONBytes, &cfg); err != nil {
 		return nil, err
 	}
 	if cfg == nil {
@@ -437,7 +435,8 @@ func (s *Server) subscriptionPreview(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid request")
 		return
 	}
-	body, userinfo, err := subscription.Fetch(r.Context(), strings.TrimSpace(req.URL))
+	url := strings.TrimSpace(req.URL)
+	body, userinfo, err := subscription.Fetch(r.Context(), url)
 	if err != nil {
 		writeError(w, http.StatusUnprocessableEntity, err.Error())
 		return
@@ -448,7 +447,7 @@ func (s *Server) subscriptionPreview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out := make([]map[string]any, 0, len(servers))
-	previewCfg := &model.Config{}
+	previewCfg := &model.Config{Subscriptions: []model.Subscription{{ID: "preview", URL: url, Mode: model.SubscriptionAuto}}}
 	for i, srv := range servers {
 		o, err := srv.ParseOutbound()
 		if err != nil {
@@ -458,7 +457,7 @@ func (s *Server) subscriptionPreview(w http.ResponseWriter, r *http.Request) {
 		if srv.Link == "" {
 			typ = model.ConnSingBox
 		}
-		cn := model.Connection{ID: fmt.Sprintf("preview-%d", i), Name: srv.Name, Type: typ, Link: srv.Link, Outbound: srv.Outbound}
+		cn := model.Connection{ID: fmt.Sprintf("preview-%d", i), Name: srv.Name, Type: typ, Link: srv.Link, Outbound: srv.Outbound, Subscription: "preview"}
 		previewCfg.Connections = append(previewCfg.Connections, cn)
 		out = append(out, map[string]any{
 			"name": srv.Name, "type": typ, "protocol": o["type"],
@@ -500,24 +499,27 @@ func (s *Server) subscriptionRefresh(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
-// subscriptionApply applies the staged feed revision without re-downloading it,
-// so the override works even when the provider has become unreachable. The
-// revision must match the pending list the panel displayed; a stale revision
-// is a conflict, not a silent apply of a different list.
+// subscriptionApply applies the staged feed without re-downloading it. Both
+// the displayed configuration and pending list must still be current.
 func (s *Server) subscriptionApply(w http.ResponseWriter, r *http.Request) {
 	if !subscriptionGuard(w, r) {
 		return
 	}
 	var req struct {
-		ID       string `json:"id"`
-		Revision string `json:"revision"`
+		ID              string `json:"id"`
+		ConfigRevision  string `json:"config_revision"`
+		PendingRevision string `json:"pending_revision"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 8<<10)).Decode(&req); err != nil {
+	if err := decodeJSONRequest(w, r, 8<<10, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request")
 		return
 	}
+	if req.ConfigRevision == "" || req.PendingRevision == "" {
+		writeError(w, http.StatusConflict, "config_revision and pending_revision are required; reload the panel and review the current update")
+		return
+	}
 	ctx := daemon.WithActor(r.Context(), daemon.Actor{Who: "user", From: clientIP(r)})
-	if err := s.D.ApplyPendingSubscription(ctx, strings.TrimSpace(req.ID), strings.TrimSpace(req.Revision)); err != nil {
+	if err := s.D.ApplyPendingSubscription(ctx, strings.TrimSpace(req.ID), req.ConfigRevision, req.PendingRevision); err != nil {
 		if errors.Is(err, daemon.ErrStaleRevision) {
 			writeError(w, http.StatusConflict, err.Error())
 			return

@@ -46,6 +46,22 @@ func TestSubscriptionPreview(t *testing.T) {
 	}
 }
 
+func TestSubscriptionPreviewHysteria2WithHoppingPorts(t *testing.T) {
+	feed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`[{"type":"hysteria2","server":"vpn.example.test","server_ports":["20000:20003"],"password":"example","tls":{"enabled":true}}]`))
+	}))
+	defer feed.Close()
+	s, _ := newServer()
+	w := do(t, s.Handler(), "POST", "/api/subscriptions/preview", `{"url":"`+feed.URL+`"}`, "secret", lan)
+	want := http.StatusOK
+	if !testHasHysteria2 {
+		want = http.StatusUnprocessableEntity
+	}
+	if w.Code != want {
+		t.Fatalf("want %d, got %d: %s", want, w.Code, w.Body.String())
+	}
+}
+
 func TestSubscriptionPreviewBadURL(t *testing.T) {
 	s, _ := newServer()
 	w := do(t, s.Handler(), "POST", "/api/subscriptions/preview", `{"url":"ftp://x"}`, "secret", lan)
@@ -72,22 +88,29 @@ func TestSubscriptionRefresh(t *testing.T) {
 func TestSubscriptionApply(t *testing.T) {
 	s, d := newServer()
 	d.cfg.Subscriptions = []model.Subscription{{ID: "feed", URL: "https://provider.example/sub"}}
+	d.cfg.Revision = "config-1"
 	h := s.Handler()
-	if w := do(t, h, "POST", "/api/subscriptions/apply", `{"id":"feed"}`, "secret", lan); w.Code != http.StatusUnprocessableEntity {
-		t.Fatalf("no pending update: %d %s", w.Code, w.Body.String())
+	const current = `{"id":"feed","config_revision":"config-1","pending_revision":"pending-1"}`
+	if w := do(t, h, "POST", "/api/subscriptions/apply", current, "secret", lan); w.Code != http.StatusConflict {
+		t.Fatalf("withdrawn pending update: %d %s", w.Code, w.Body.String())
 	}
-	d.pendingApply, d.pendingRevision = "feed", "rev-1"
-	if w := do(t, h, "POST", "/api/subscriptions/apply", `{"id":"feed","revision":"rev-1"}`, "secret", lan); w.Code != http.StatusOK {
-		t.Fatalf("apply: %d %s", w.Code, w.Body.String())
-	}
-	if w := do(t, h, "POST", "/api/subscriptions/apply", `{"id":"feed","revision":"rev-old"}`, "secret", lan); w.Code != http.StatusConflict {
-		t.Fatalf("stale revision: %d %s", w.Code, w.Body.String())
-	}
-	if w := do(t, h, "POST", "/api/subscriptions/apply", `{"id":"feed"}`, "secret", lan); w.Code != http.StatusConflict {
-		t.Fatalf("missing revision: %d %s", w.Code, w.Body.String())
-	}
-	if w := do(t, h, "POST", "/api/subscriptions/apply", `{"id":"missing","revision":"rev-1"}`, "secret", lan); w.Code != http.StatusUnprocessableEntity {
-		t.Fatalf("unknown id: %d", w.Code)
+	d.pendingApply, d.pendingRevision = "feed", "pending-1"
+	for _, tc := range []struct {
+		name, body string
+		want       int
+	}{
+		{"current", current, http.StatusOK},
+		{"stale config", `{"id":"feed","config_revision":"config-old","pending_revision":"pending-1"}`, http.StatusConflict},
+		{"stale pending", `{"id":"feed","config_revision":"config-1","pending_revision":"pending-old"}`, http.StatusConflict},
+		{"missing config", `{"id":"feed","pending_revision":"pending-1"}`, http.StatusConflict},
+		{"missing pending", `{"id":"feed","config_revision":"config-1"}`, http.StatusConflict},
+		{"unknown feed", `{"id":"missing","config_revision":"config-1","pending_revision":"pending-1"}`, http.StatusUnprocessableEntity},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if w := do(t, h, "POST", "/api/subscriptions/apply", tc.body, "secret", lan); w.Code != tc.want {
+				t.Fatalf("want %d, got %d: %s", tc.want, w.Code, w.Body.String())
+			}
+		})
 	}
 }
 

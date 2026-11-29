@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"maps"
@@ -21,14 +22,17 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/subscription"
 )
 
+// MaxConfigJSONBytes is the JSON request limit for a complete operator
+// configuration. Feed updates must leave that configuration API-editable.
+const MaxConfigJSONBytes = 8 << 20
+
 // errInvalidRevision marks a staged feed that cannot apply against the
 // current config. Retrying it every tick would block all future fetches, so
 // it is discarded with backoff instead.
 var errInvalidRevision = errors.New("invalid subscription revision")
 
-// ErrStaleRevision reports an Apply-now request whose revision no longer
-// matches the staged update, so a second client cannot authorize interrupting
-// traffic for a list the operator never saw.
+// ErrStaleRevision reports a refresh or Apply-now request whose source,
+// configuration, or staged list is no longer current.
 var ErrStaleRevision = errors.New("subscription revision is stale")
 
 // subState tracks one applied source generation. An in-flight fetch holds the
@@ -117,7 +121,7 @@ func (d *Daemon) subscriptionTick(ctx context.Context) {
 			continue
 		}
 		switch {
-		case len(d.cfg.SubscriptionMembers(s.ID)) == 0:
+		case st.pending == nil && len(d.cfg.SubscriptionMembers(s.ID)) == 0:
 			due = append(due, s.ID)
 		case s.AutoUpdate && (st.lastCheck.IsZero() || now.Sub(st.lastCheck) >= time.Duration(s.RefreshInterval)*time.Second):
 			due = append(due, s.ID)
@@ -297,22 +301,8 @@ func (d *Daemon) applyPendingLocked(ctx context.Context, id string, force bool) 
 		st.pending = nil
 		return nil
 	}
-	var gate func() bool
-	if !force && d.engineInputChangedLocked(next) {
-		var downMembers []string
-		if d.subscriptionDownLocked(id, time.Now()) {
-			downMembers = d.cfg.ActiveSubscriptionMembers(id)
-		}
-		// Exclusion and count share one tracker lock, and the engine pauses
-		// admission and drains in-flight flows before the final check, so a
-		// connection arriving during the swap cannot be torn down by it.
-		if d.stats.IdleCountExcluding(downMembers) > 0 {
-			return nil
-		}
-		gate = func() bool { return d.stats.IdleCountExcluding(downMembers) == 0 }
-	}
 	st.pending = nil
-	err := d.applySubscriptionConfigLocked(ctx, next, id, p.reason, gate)
+	err := d.applySubscriptionConfigLocked(ctx, next, id, p.reason, force)
 	if err != nil && !errors.Is(err, errConfigNotSaved) {
 		if errors.Is(err, engine.ErrRestartDeferred) {
 			// The old core kept running; retry the same revision next tick.
@@ -344,25 +334,23 @@ func (d *Daemon) applyPendingLocked(ctx context.Context, id string, force bool) 
 }
 
 // ApplyPendingSubscription applies the staged server list now, bypassing the
-// idle gate for this one attempt. The revision must match the staged update
-// the panel displayed; a stale revision is rejected so a concurrent refresh
-// cannot slip a different list under the operator's confirmation. It never
-// re-downloads the feed, so the override works even when the provider has
-// become unreachable.
-func (d *Daemon) ApplyPendingSubscription(ctx context.Context, id, revision string) error {
+// idle gate for this one attempt. Both the config and staged list must match
+// what the operator confirmed. It never re-downloads the feed, so the override
+// works even when the provider has become unreachable.
+func (d *Daemon) ApplyPendingSubscription(ctx context.Context, id, configRevision, pendingRevision string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.cfg == nil || d.closed {
 		return fmt.Errorf("daemon is not running")
 	}
+	if configRevision == "" || configRevision != d.cfg.Revision {
+		return fmt.Errorf("%w: reload the panel and review the current configuration", ErrStaleRevision)
+	}
 	if d.cfg.SubscriptionByID(id) == nil {
 		return fmt.Errorf("unknown subscription %q", id)
 	}
 	st := d.subs[id]
-	if st == nil || st.pending == nil {
-		return fmt.Errorf("subscription %q has no pending update", id)
-	}
-	if revision == "" || st.pending.revision != revision {
+	if st == nil || st.pending == nil || pendingRevision == "" || st.pending.revision != pendingRevision {
 		return fmt.Errorf("%w: refresh the panel and review the current pending list", ErrStaleRevision)
 	}
 	if err := d.applyPendingLocked(ctx, id, true); err != nil {
@@ -388,15 +376,29 @@ func (d *Daemon) engineInputChangedLocked(next *model.Config) bool {
 	return !bytes.Equal(prevOut.SingBox, nextOut.SingBox)
 }
 
-// applySubscriptionConfigLocked applies and saves a refreshed configuration.
-// gate, when set, is re-checked by the engine after it pauses admission and
-// drains in-flight flows, right before the core swap.
-func (d *Daemon) applySubscriptionConfigLocked(ctx context.Context, cfg *model.Config, id, reason string, gate func() bool) error {
+// applySubscriptionConfigLocked validates and activates a refreshed configuration.
+func (d *Daemon) applySubscriptionConfigLocked(ctx context.Context, cfg *model.Config, id, reason string, force bool) error {
 	// Compile assumes Validate already ran; a feed can materialize members
 	// that are engine-valid but forbidden for the current routing targets,
 	// and persisting those would break the next startup.
 	if err := cfg.Validate(); err != nil {
 		return fmt.Errorf("%w: %v", errInvalidRevision, err)
+	}
+	if err := d.checkRefreshedConfigSizeLocked(cfg); err != nil {
+		return err
+	}
+	var gate func() bool
+	if !force && d.engineInputChangedLocked(cfg) {
+		var downMembers []string
+		if d.subscriptionDownLocked(id, time.Now()) {
+			downMembers = d.cfg.ActiveSubscriptionMembers(id)
+		}
+		// The engine pauses admission and drains in-flight flows before
+		// repeating the check. A new flow cannot slip into the core swap.
+		if d.stats.IdleCountExcluding(downMembers) > 0 {
+			return engine.ErrRestartDeferred
+		}
+		gate = func() bool { return d.stats.IdleCountExcluding(downMembers) == 0 }
 	}
 	// The real apply compiles with the current network topology. Do not
 	// classify failures from a topology-free preview as feed rejection.
@@ -435,6 +437,35 @@ func (d *Daemon) applySubscriptionConfigLocked(ctx context.Context, cfg *model.C
 	}
 	d.audit("subscription", "Subscription updated", id, "ok", "server list refreshed ("+reason+")")
 	return err
+}
+
+var errConfigJSONTooLarge = errors.New("configuration JSON too large")
+
+type configJSONBudget int
+
+func (b *configJSONBudget) Write(p []byte) (int, error) {
+	if len(p) > int(*b) {
+		return 0, errConfigJSONTooLarge
+	}
+	*b -= configJSONBudget(len(p))
+	return len(p), nil
+}
+
+func (d *Daemon) checkRefreshedConfigSizeLocked(cfg *model.Config) error {
+	snapshot := *cfg
+	snapshot.Revision = d.revisionToken(d.revisionSeq + 1)
+	// Match GET /api/config's v1 encoding, including the committed revision
+	// and trailing newline. Stream into a bounded counter, not a second copy.
+	budget := configJSONBudget(MaxConfigJSONBytes - 1)
+	err := jsonv2.MarshalWrite(&budget, &snapshot, json.DefaultOptionsV1())
+	switch {
+	case errors.Is(err, errConfigJSONTooLarge):
+		return fmt.Errorf("%w: the refreshed list would make the configuration exceed %d bytes; use a smaller feed or remove unused configuration and refresh again", errInvalidRevision, MaxConfigJSONBytes)
+	case err != nil:
+		return fmt.Errorf("%w: the refreshed list cannot be saved as JSON; check the feed format and refresh again", errInvalidRevision)
+	default:
+		return nil
+	}
 }
 
 // stageRefreshedConfig materializes parsed servers as member connections,

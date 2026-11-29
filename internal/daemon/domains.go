@@ -422,7 +422,7 @@ func (d *Daemon) RefreshDomains(ctx context.Context, names []string, preview boo
 		cache = domaincache.New(time.Now)
 		commitGen = nil
 	}
-	dnsCfg := d.dnsConfig(cfg.DNS)
+	dnsCfg := d.dnsConfig(cfg.DNS, cfg)
 	dnsCfg.Timeout = 3 * time.Second
 	resolver := dnsfront.New(dnsCfg)
 	defer resolver.CloseIdle()
@@ -539,7 +539,7 @@ func (d *Daemon) runDomains(ctx context.Context) {
 				if resolver != nil {
 					resolver.CloseIdle()
 				}
-				dnsCfg := d.dnsConfig(cfg.DNS)
+				dnsCfg := d.dnsConfig(cfg.DNS, cfg)
 				dnsCfg.Timeout = 3 * time.Second
 				resolver = dnsfront.New(dnsCfg)
 				generation = gen

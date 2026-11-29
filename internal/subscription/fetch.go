@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -28,25 +29,75 @@ var (
 	sharedIPv4         = netip.MustParsePrefix("100.64.0.0/10")
 )
 
-func newFeedClient(origin netip.Addr) *http.Client {
+func newFeedClient(origin *url.URL) *http.Client {
+	public := newFeedTransport(netip.AddrPort{})
+	var transport http.RoundTripper = public
+	if endpoint := localFeedEndpoint(origin); endpoint.IsValid() {
+		transport = &localFeedTransport{origin: origin, local: newFeedTransport(endpoint), public: public}
+	}
+	return &http.Client{Transport: transport, CheckRedirect: checkFeedRedirect}
+}
+
+// Keep the local socket exception and its connection pool confined to the
+// exact configured origin, before the HTTP transport normalizes the host.
+type localFeedTransport struct {
+	origin        *url.URL
+	local, public *http.Transport
+}
+
+func (t *localFeedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if sameFeedOrigin(req.URL, t.origin) {
+		return t.local.RoundTrip(req)
+	}
+	return t.public.RoundTrip(req)
+}
+
+func (t *localFeedTransport) CloseIdleConnections() {
+	t.local.CloseIdleConnections()
+	t.public.CloseIdleConnections()
+}
+
+func sameFeedOrigin(a, b *url.URL) bool { return a.Scheme == b.Scheme && a.Host == b.Host }
+
+func localFeedEndpoint(origin *url.URL) netip.AddrPort {
+	ip, err := netip.ParseAddr(origin.Hostname())
+	if err != nil || !localFeedIP(ip.Unmap()) {
+		return netip.AddrPort{}
+	}
+	port := origin.Port()
+	if port == "" {
+		port = "80"
+		if origin.Scheme == "https" {
+			port = "443"
+		}
+	}
+	n, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || n == 0 {
+		return netip.AddrPort{}
+	}
+	return netip.AddrPortFrom(ip, uint16(n))
+}
+
+func localFeedIP(ip netip.Addr) bool {
+	return ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || sharedIPv4.Contains(ip)
+}
+
+func newFeedTransport(local netip.AddrPort) *http.Transport {
 	var dialer net.Dialer
-	return &http.Client{
-		// Never use an environment proxy or share connections across fetch policies.
-		Transport: &http.Transport{
-			DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
-				// The transport can outlive the request deadline while dialing.
-				ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-				defer cancel()
-				return dialFeed(ctx, network, address, origin, net.DefaultResolver.LookupNetIP, dialer.DialContext)
-			},
-			ForceAttemptHTTP2:   true,
-			TLSHandshakeTimeout: 10 * time.Second,
+	// Never use an environment proxy or share connections across fetch policies.
+	return &http.Transport{
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			// The transport can outlive the request deadline while dialing.
+			ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			defer cancel()
+			return dialFeed(ctx, network, address, local, net.DefaultResolver.LookupNetIP, dialer.DialContext)
 		},
-		CheckRedirect: checkFeedRedirect,
+		ForceAttemptHTTP2:   true,
+		TLSHandshakeTimeout: 10 * time.Second,
 	}
 }
 
-func dialFeed(ctx context.Context, network, address string, origin netip.Addr,
+func dialFeed(ctx context.Context, network, address string, local netip.AddrPort,
 	lookup func(context.Context, string, string) ([]netip.Addr, error),
 	dial func(context.Context, string, string) (net.Conn, error),
 ) (net.Conn, error) {
@@ -55,12 +106,13 @@ func dialFeed(ctx context.Context, network, address string, origin netip.Addr,
 		return nil, err
 	}
 	if ip, err := netip.ParseAddr(host); err == nil {
-		addr := ip.Unmap()
-		// Only a literal matching the configured IP can opt in to local access.
-		explicitLocal := addr == origin.Unmap() && ip.Zone() == origin.Zone() &&
-			(addr.IsPrivate() || addr.IsLoopback() || addr.IsLinkLocalUnicast() || sharedIPv4.Contains(addr))
-		if !explicitLocal && !publicip.Allowed(ip) {
-			return nil, errFeedDestination
+		if !publicip.Allowed(ip) {
+			n, err := strconv.ParseUint(port, 10, 16)
+			addr := ip.Unmap()
+			if err != nil || !localFeedIP(addr) || n == 0 || uint16(n) != local.Port() ||
+				addr != local.Addr().Unmap() || ip.Zone() != local.Addr().Zone() {
+				return nil, errFeedDestination
+			}
 		}
 		return dial(ctx, network, net.JoinHostPort(ip.String(), port))
 	}
@@ -112,15 +164,8 @@ func checkFeedRedirect(req *http.Request, via []*http.Request) error {
 	if previous.Scheme == "https" && req.URL.Scheme != "https" {
 		return errors.New("subscription redirect cannot downgrade HTTPS")
 	}
-	// A private-IP exception is for the configured service, not every port
-	// on that machine. Public redirects still pass the dial-time policy.
-	if ip, err := netip.ParseAddr(req.URL.Hostname()); err == nil && !publicip.Allowed(ip) {
-		if req.URL.Host != original.Host || req.URL.Scheme != original.Scheme {
-			return errFeedDestination
-		}
-	}
 	req.Header.Del("Referer")
-	if req.URL.Host != original.Host || req.URL.Scheme != original.Scheme {
+	if !sameFeedOrigin(req.URL, original) {
 		req.Header.Del("Authorization")
 		req.Header.Del("Cookie")
 		req.URL.User = nil
@@ -146,8 +191,7 @@ func Fetch(ctx context.Context, rawURL string) ([]byte, *Userinfo, error) {
 	}
 	// Some providers gate feeds on a client User-Agent.
 	req.Header.Set("User-Agent", "KeenProxy")
-	origin, _ := netip.ParseAddr(u.Hostname())
-	client := newFeedClient(origin)
+	client := newFeedClient(u)
 	defer client.CloseIdleConnections()
 	resp, err := client.Do(req)
 	if err != nil {

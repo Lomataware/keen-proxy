@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -379,7 +380,7 @@ func TestRefreshRejectedByValidationKeepsConfig(t *testing.T) {
 	if !changed {
 		t.Fatal("materialization must report a change")
 	}
-	if err := d.applySubscriptionConfigLocked(context.Background(), next, "feed", "periodic", nil); !errors.Is(err, errInvalidRevision) {
+	if err := d.applySubscriptionConfigLocked(context.Background(), next, "feed", "periodic", true); !errors.Is(err, errInvalidRevision) {
 		t.Fatalf("validation must reject the shadowtls member for strict DNS, got %v", err)
 	}
 	if d.cfg != cfg {
@@ -397,6 +398,94 @@ func TestRefreshRejectedByValidationKeepsConfig(t *testing.T) {
 	}
 }
 
+func TestOversizedRefreshKeepsWorkingConfigAndRetries(t *testing.T) {
+	holdMemoryLimit(t)
+	var body atomic.Pointer[string]
+	// A small, valid link list fits comfortably within the per-feed limit.
+	const privateName = "private-provider-label"
+	oversized := strings.TrimSuffix(linkA, "#A") + "#" + privateName + strings.Repeat("n", 16<<10)
+	body.Store(&oversized)
+	feed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(*body.Load()))
+	}))
+	t.Cleanup(feed.Close)
+
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	d := newMemoryDaemon(t, path, &gateRunner{})
+	t.Cleanup(d.shutdown)
+	cfg := quietConfig(t)
+	cfg.Subscriptions = []model.Subscription{{ID: "feed", URL: feed.URL, Mode: model.SubscriptionAuto, AutoUpdate: true, RefreshInterval: 600}}
+	// JSON's HTML escapes fill the budget without a large YAML fixture.
+	cfg.Groups = []model.Group{{Name: strings.Repeat("<", (MaxConfigJSONBytes-(8<<10))/6), Target: model.TargetDirect, Disabled: true}}
+	cfg, _ = stageRefreshedConfig(cfg, "feed", parseServers(t, linkB))
+	if err := d.Apply(t.Context(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := len(raw) + 1; n > MaxConfigJSONBytes || n+len(oversized)-len(linkB) <= MaxConfigJSONBytes {
+		t.Fatalf("fixture did not fit before refresh or will not exceed the JSON budget after it: %d bytes", n)
+	}
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldMember := cfg.SubscriptionMembers("feed")[0]
+	err = d.RefreshSubscription(t.Context(), "feed")
+	if !errors.Is(err, errInvalidRevision) || !strings.Contains(err.Error(), "use a smaller feed") {
+		t.Fatalf("expected actionable oversized config rejection, got %v", err)
+	}
+	if strings.Contains(err.Error(), privateName) {
+		t.Fatal("oversized refresh exposed feed details")
+	}
+	st := d.Status(t.Context()).Subscriptions["feed"]
+	if st.Pending || st.Error != err.Error() || !time.Now().Before(d.subs["feed"].nextRetry) {
+		t.Fatalf("oversized revision was not discarded with a visible error and backoff: %+v", st)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.cfg != cfg || d.live.Load() != cfg || !bytes.Equal(before, after) || selectorNow(t, d, compile.SubscriptionTagPrefix+"feed") != oldMember {
+		t.Fatal("oversized refresh changed working configuration, routing, or disk")
+	}
+
+	recovered := linkA
+	body.Store(&recovered)
+	d.subs["feed"].nextRetry = time.Now().Add(-time.Second)
+	d.subs["feed"].lastCheck = time.Now().Add(-time.Hour)
+	d.subscriptionTick(t.Context())
+	if st = d.Status(t.Context()).Subscriptions["feed"]; st.Error != "" || st.Pending ||
+		len(d.cfg.Connections) != 1 || d.cfg.Connections[0].Link != linkA {
+		t.Fatalf("valid follow-up did not clear the rejection and activate: %+v", st)
+	}
+}
+
+func TestRefreshedConfigSizeIncludesCommittedRevisionAndNewline(t *testing.T) {
+	d := New(Options{})
+	d.revisionSeq = 35 // The commit advances to "10" in base 36.
+	cfg := stageConfig()
+	cfg.Revision = d.revisionEpoch + ":10"
+	cfg.Groups = []model.Group{{Name: "<", Target: model.TargetDirect}}
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	left := MaxConfigJSONBytes - len(raw) - 1
+	// Each '<' occupies six bytes on the wire with default JSON escaping.
+	cfg.Groups[0].Name += strings.Repeat("<", left/6) + strings.Repeat("x", left%6)
+	cfg.Revision = ""
+	if err := d.checkRefreshedConfigSizeLocked(cfg); err != nil {
+		t.Fatalf("configuration exactly at the PUT limit was rejected: %v", err)
+	}
+	cfg.Groups[0].Name += "x"
+	if err := d.checkRefreshedConfigSizeLocked(cfg); !errors.Is(err, errInvalidRevision) {
+		t.Fatalf("configuration one byte over the PUT limit was accepted: %v", err)
+	}
+}
+
 func TestApplyPendingSubscription(t *testing.T) {
 	dir := t.TempDir()
 	d := New(Options{RuleSetDir: dir, ConfigPath: filepath.Join(dir, "config.yaml")})
@@ -408,11 +497,12 @@ func TestApplyPendingSubscription(t *testing.T) {
 	cfg.DNS.Bootstrap = map[string]string{"dns.example": "127.0.0.1"}
 	cfg.Defaults()
 	d.cfg = cfg
+	cfg.Revision = d.nextRevisionLocked()
 	ctx := context.Background()
-	if err := d.ApplyPendingSubscription(ctx, "missing", "rev"); err == nil {
+	if err := d.ApplyPendingSubscription(ctx, "missing", cfg.Revision, "rev"); err == nil {
 		t.Error("unknown subscription accepted")
 	}
-	if err := d.ApplyPendingSubscription(ctx, "feed", "rev"); err == nil {
+	if err := d.ApplyPendingSubscription(ctx, "feed", cfg.Revision, "rev"); !errors.Is(err, ErrStaleRevision) {
 		t.Error("apply without a staged update accepted")
 	}
 	// Stage a candidate that validation rejects: the override must return the
@@ -425,13 +515,13 @@ func TestApplyPendingSubscription(t *testing.T) {
 		reason:   "manual",
 		revision: "rev-invalid",
 	}
-	if err := d.ApplyPendingSubscription(ctx, "feed", "rev-other"); !errors.Is(err, ErrStaleRevision) {
+	if err := d.ApplyPendingSubscription(ctx, "feed", cfg.Revision, "rev-other"); !errors.Is(err, ErrStaleRevision) {
 		t.Fatalf("stale revision must be a conflict, got %v", err)
 	}
 	if st.pending == nil {
 		t.Fatal("stale revision must not discard the staged list")
 	}
-	if err := d.ApplyPendingSubscription(ctx, "feed", "rev-invalid"); err == nil {
+	if err := d.ApplyPendingSubscription(ctx, "feed", cfg.Revision, "rev-invalid"); !errors.Is(err, errInvalidRevision) {
 		t.Fatal("invalid staged candidate must fail")
 	}
 	if st.pending != nil {

@@ -112,7 +112,8 @@ export const api = {
   parseLink: (link: string) => request<LinkPreview>('POST', '/api/links/parse', { link }),
   subscriptionPreview: (url: string) => request<SubscriptionPreview>('POST', '/api/subscriptions/preview', { url }),
   subscriptionRefresh: (id: string) => request<{ ok: boolean }>('POST', '/api/subscriptions/refresh', { id }),
-  subscriptionApply: (id: string, revision: string) => request<{ ok: boolean }>('POST', '/api/subscriptions/apply', { id, revision }),
+  subscriptionApply: (id: string, config_revision: string, pending_revision: string) =>
+    request<{ ok: boolean }>('POST', '/api/subscriptions/apply', { id, config_revision, pending_revision }),
   importAmnezia: (uri: string) => request<{ profiles: Connection[] }>('POST', '/api/amnezia/import', { uri }),
   stats: (series = false) => request<StatsSnapshot>('GET', `/api/stats${series ? '?series=1' : ''}`),
   hosts: (tag: string, q = '', limit = 200) =>

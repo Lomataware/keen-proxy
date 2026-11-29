@@ -73,22 +73,25 @@ type managedConn struct {
 // Close closes the socket and releases its cancellation bridge on the first call.
 func (c *managedConn) Close() error { err := c.Conn.Close(); c.once.Do(c.done); return err }
 
-// dnsDial follows a connection selector but rejects direct exits; direct DNS fallback
-// uses the separate explicit resolver policy.
-func (d *Daemon) dnsDial(id string) func(context.Context, string, string) (net.Conn, error) {
-	return func(ctx context.Context, network, address string) (net.Conn, error) {
-		tag := id
-		cfg := d.live.Load()
-		if cfg != nil {
-			if cfg.SubscriptionByID(id) != nil {
-				tag = compile.SubscriptionTagPrefix + id
-			}
-			for _, cn := range cfg.Connections {
-				if cn.ID == id && (cn.Fallback != "" || cn.Disabled) {
-					tag = compile.FailoverTagPrefix + id
-				}
+// dnsOutboundPrefix selects the kind of route tag compiled for this configuration.
+func dnsOutboundPrefix(cfg *model.Config, id string) string {
+	if cfg != nil {
+		if cfg.SubscriptionByID(id) != nil {
+			return compile.SubscriptionTagPrefix
+		}
+		for _, cn := range cfg.Connections {
+			if cn.ID == id && (cn.Fallback != "" || cn.Disabled) {
+				return compile.FailoverTagPrefix
 			}
 		}
+	}
+	return ""
+}
+
+// dnsDial follows a connection selector but rejects direct exits; direct DNS fallback
+// uses the separate explicit resolver policy.
+func (d *Daemon) dnsDial(id, tag string) func(context.Context, string, string) (net.Conn, error) {
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
 		out, engCtx, ok := d.eng.Outbound(tag)
 		if !ok {
 			return nil, fmt.Errorf("DNS connection %s is not running", id)
@@ -121,7 +124,7 @@ func (d *Daemon) dnsDial(id string) func(context.Context, string, string) (net.C
 }
 
 // dnsConfig translates validated DNS policy into frontend transports and fallback behavior.
-func (d *Daemon) dnsConfig(cfg model.DNS) dnsfront.Config {
+func (d *Daemon) dnsConfig(cfg model.DNS, routes *model.Config) dnsfront.Config {
 	c := dnsfront.Config{Listen: cfg.Listen, Timeout: 5 * time.Second, Bootstrap: cfg.Bootstrap, RequireBootstrap: cfg.Route != "", Route: cfg.Route, Log: d.log}
 	for _, raw := range cfg.Upstreams {
 		u, _ := model.ParseUpstream(raw)
@@ -131,7 +134,7 @@ func (d *Daemon) dnsConfig(cfg model.DNS) dnsfront.Config {
 		c.Fallback = cfg.Fallback
 	}
 	if cfg.Route == "connection" {
-		c.DialContext = d.dnsDial(cfg.Connection)
+		c.DialContext = d.dnsDial(cfg.Connection, dnsOutboundPrefix(routes, cfg.Connection)+cfg.Connection)
 		c.Route = "connection:" + cfg.Connection
 		c.DirectFallback = cfg.Failure == "direct"
 	}
@@ -144,7 +147,8 @@ func (d *Daemon) CheckDNS(ctx context.Context, cfg *model.Config) (DNSCheck, err
 		return DNSCheck{}, err
 	}
 	route := ""
-	c := d.dnsConfig(cfg.DNS)
+	// The draft supplies DNS policy, but only the applied profiles are running.
+	c := d.dnsConfig(cfg.DNS, d.live.Load())
 	c.OnRoute = func(r string) { route = r }
 	s := dnsfront.New(c)
 	defer s.CloseIdle()

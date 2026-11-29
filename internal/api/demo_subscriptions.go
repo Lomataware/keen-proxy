@@ -24,13 +24,13 @@ func (d *Demo) RefreshSubscription(_ context.Context, id string) error {
 }
 
 // ApplyPendingSubscription reports that the demo never stages feed updates.
-func (d *Demo) ApplyPendingSubscription(_ context.Context, id, _ string) error {
+func (d *Demo) ApplyPendingSubscription(_ context.Context, id, _, _ string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.cfg.SubscriptionByID(id) == nil {
 		return fmt.Errorf("unknown subscription %q", id)
 	}
-	return fmt.Errorf("subscription %q has no pending update", id)
+	return daemon.ErrStaleRevision
 }
 
 // demoSubscriptions synthesizes feed state for the configured subscriptions.

@@ -57,14 +57,14 @@ func (f *fakeDaemon) RefreshSubscription(_ context.Context, id string) error {
 	}
 	return nil
 }
-func (f *fakeDaemon) ApplyPendingSubscription(_ context.Context, id, revision string) error {
+func (f *fakeDaemon) ApplyPendingSubscription(_ context.Context, id, configRevision, pendingRevision string) error {
+	if configRevision == "" || configRevision != f.cfg.Revision {
+		return daemon.ErrStaleRevision
+	}
 	if f.cfg.SubscriptionByID(id) == nil {
 		return errors.New("unknown subscription")
 	}
-	if id != f.pendingApply {
-		return errors.New("no pending update")
-	}
-	if revision != f.pendingRevision {
+	if id != f.pendingApply || pendingRevision == "" || pendingRevision != f.pendingRevision {
 		return daemon.ErrStaleRevision
 	}
 	return nil
@@ -260,7 +260,7 @@ func TestConfigRequestJSON(t *testing.T) {
 		{"unknown field", `{"unknown":1}`, false},
 		{"second JSON value", "{}\n{}", false},
 		{"invalid suffix", "{} x", false},
-		{"oversize whitespace", "{}" + strings.Repeat(" ", maxConfigJSONBytes-1), false},
+		{"oversize whitespace", "{}" + strings.Repeat(" ", daemon.MaxConfigJSONBytes-1), false},
 		{"empty object", " \t{}\r\n", true},
 		{"configuration", `{"groups":[{"name":"g","target":"direct","entries":["example.com"]}]}`, true},
 	}

@@ -5,10 +5,12 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"regexp"
+
 	"github.com/ordo-systems/keen-proxy/internal/compile"
 	"github.com/ordo-systems/keen-proxy/internal/engine"
 	"github.com/ordo-systems/keen-proxy/internal/model"
-	"regexp"
+	"github.com/ordo-systems/keen-proxy/internal/subscription"
 )
 
 // validateEngineProfiles checks profile fields and constructs engine options without starting it.
@@ -60,14 +62,16 @@ func profileString(out map[string]any, key string) string {
 }
 
 // validateOutboundFields enforces required fields that permissive engine decoding may accept.
-func validateOutboundFields(out map[string]any) error {
+func validateOutboundFields(out map[string]any, feedMember bool) error {
 	typ := profileString(out, "type")
 	if serverProfileTypes[typ] {
 		if profileString(out, "server") == "" {
 			return invalidProfileField("server")
 		}
-		if out["server_port"] == nil {
-			return invalidProfileField("server_port")
+		if port, present := out["server_port"]; port == nil {
+			if present || !feedMember || typ != "hysteria2" || !subscription.ValidHysteriaServerPorts(out["server_ports"]) {
+				return invalidProfileField("server_port")
+			}
 		}
 	}
 	if typ == "vless" && !profileUUID.MatchString(profileString(out, "uuid")) {
@@ -83,7 +87,7 @@ func validateProfileFields(cfg *model.Config) error {
 		if err := validateWGKeys(connection.WireGuard); err != nil {
 			return err
 		}
-		if err := validateOutboundFields(connection.Outbound); err != nil {
+		if err := validateOutboundFields(connection.Outbound, connection.Subscription != ""); err != nil {
 			return err
 		}
 	}

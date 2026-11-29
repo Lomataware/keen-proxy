@@ -348,9 +348,13 @@ api_get config | cmp -s "$ACTIVATION_TMP/baseline.json" - || fail "resource prev
 resource_http() {
 	ip netns exec client curl -fsS -m 3 -H "Host: $1" http://198.51.100.3/ >/dev/null 2>&1
 }
-resource_apply() {
-	curl -fsS -m 10 -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-		--data-binary "@$1" http://127.0.0.1:8086/api/config >/dev/null
+# These scenarios intentionally build each draft from the same baseline.
+# Authorize its replacement against the currently applied revision.
+apply_snapshot() {
+	revision=$(api_get config | python3 -c 'import json,sys; print(json.load(sys.stdin)["revision"])') || return 1
+	draft=$(python3 -c 'import json,sys; c=json.load(sys.stdin); c["revision"]=sys.argv[1]; print(json.dumps(c))' "$revision") || return 1
+	printf '%s\n' "$draft" | curl -fsS -m 15 -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+		--data-binary @- http://127.0.0.1:8086/api/config >/dev/null
 }
 python3 - "$ACTIVATION_TMP/baseline.json" "$ACTIVATION_TMP/resources.json" "$ACTIVATION_TMP" <<'PY'
 import json, pathlib, sys
@@ -370,15 +374,15 @@ config["local_presets"] = [preset]
 config["groups"].append({k: v for k, v in preset.items() if k != "id"} | {"target": "block"})
 (root / "group.json").write_text(json.dumps(config))
 PY
-resource_apply "$ACTIVATION_TMP/local.json" || fail "local preset apply"
+apply_snapshot <"$ACTIVATION_TMP/local.json" || fail "local preset apply"
 resource_http child.suffix-test || fail "local preset changed routing before group copy"
-resource_apply "$ACTIVATION_TMP/group.json" || fail "imported group apply"
+apply_snapshot <"$ACTIVATION_TMP/group.json" || fail "imported group apply"
 if resource_http suffix-test; then fail "imported TLD suffix did not block the apex"; fi
 if resource_http child.suffix-test; then fail "imported TLD suffix did not block a subdomain"; fi
 resource_http child.suffix-test.invalid || fail "imported TLD suffix matched a non-suffix"
 resource_http notsuffix-test || fail "imported TLD suffix matched without a label boundary"
 resource_http resource-off.test || fail "imported disabled entry was activated"
-resource_apply "$ACTIVATION_TMP/baseline.json" || fail "resource scenario restore"
+apply_snapshot <"$ACTIVATION_TMP/baseline.json" || fail "resource scenario restore"
 resource_http child.suffix-test || fail "clearing imported group did not restore routing"
 ok "resource preview is read-only; local preset is inert; applied group honors suffix and disabled entry"
 
@@ -399,8 +403,7 @@ if mode == "client-blocked":
     c["clients"] = [{"name":"Activation client","mac":"02:00:00:00:00:77","ip":"192.168.77.10","mode":"full","target":"main"}]
 print(json.dumps(c))
 PY
-	curl -fsS -m 15 -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-		--data-binary @"$ACTIVATION_TMP/draft.json" http://127.0.0.1:8086/api/config >/dev/null || fail "activation $1 apply"
+	apply_snapshot <"$ACTIVATION_TMP/draft.json" || fail "activation $1 apply"
 }
 activation_rule_apply() {
 	python3 - "$ACTIVATION_TMP/baseline.json" "$1" >"$ACTIVATION_TMP/draft.json" <<'PY'
@@ -422,8 +425,7 @@ c["networks"][0]["mode"]="split"
 c["networks"][0].pop("target",None)
 print(json.dumps(c))
 PY
-	curl -fsS -m 15 -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-		--data-binary @"$ACTIVATION_TMP/draft.json" http://127.0.0.1:8086/api/config >/dev/null || fail "rule activation $1 apply"
+	apply_snapshot <"$ACTIVATION_TMP/draft.json" || fail "rule activation $1 apply"
 }
 activation_ads_allowed() {
 	answer=$(ip netns exec client dig +short +time=2 +tries=1 @8.8.8.8 x.ads.test A)
@@ -442,8 +444,7 @@ for activation_mode in blocked client-blocked; do
 done
 activation_apply direct
 ip netns exec client curl -fsS -m 3 -H 'Host: backup.test' http://198.51.100.3/ >/dev/null || fail "explicit direct fallback"
-curl -fsS -m 15 -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-	--data-binary @"$ACTIVATION_TMP/baseline.json" http://127.0.0.1:8086/api/config >/dev/null || fail "activation restore"
+apply_snapshot <"$ACTIVATION_TMP/baseline.json" || fail "activation restore"
 route_is main "group «With fallback»"
 activation_rule_apply rules-on
 if ip netns exec client curl -fsS -m 3 http://198.51.100.3/ >/dev/null 2>&1; then
@@ -465,8 +466,7 @@ fi
 activation_ads_allowed
 activation_rule_apply geo-off
 ip netns exec client curl -fsS -m 3 http://198.51.100.3/ >/dev/null || fail "all-off inverted geo became a global block"
-curl -fsS -m 15 -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-	--data-binary @"$ACTIVATION_TMP/baseline.json" http://127.0.0.1:8086/api/config >/dev/null || fail "rule activation restore"
+apply_snapshot <"$ACTIVATION_TMP/baseline.json" || fail "rule activation restore"
 route_is main "group «With fallback»"
 ok "activation rules: off domain/IP and group release DNS/traffic; parent preserves child state; all-off country inversion stays inactive"
 activation_cleanup
@@ -521,8 +521,7 @@ done
 grep -qx ready /tmp/multi-lan-udp.log || { cat /tmp/multi-lan-udp.log; fail "UDP echo server"; }
 
 multi_lan_apply() {
-	curl -fsS -m 15 -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-		--data-binary @- http://127.0.0.1:8086/api/config >/dev/null || { tail -30 /tmp/keenproxy.log; fail "$1 Apply"; }
+	apply_snapshot || { tail -30 /tmp/keenproxy.log; fail "$1 Apply"; }
 }
 api_get config >/tmp/multi-lan-baseline.json
 python3 -c '

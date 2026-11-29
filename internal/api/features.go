@@ -15,7 +15,7 @@ import (
 )
 
 // Preset preview wraps the draft with the selected preset and routing target.
-const maxPresetPreviewBytes = maxConfigJSONBytes + (64 << 10)
+const maxPresetPreviewBytes = daemon.MaxConfigJSONBytes + (64 << 10)
 
 func (s *Server) catalog(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"presets": catalog.Presets, "dns": catalog.DNS, "filters": catalog.Filters, "geoip": geoip.Builtins})
@@ -107,7 +107,7 @@ func (s *Server) refreshFilters(w http.ResponseWriter, r *http.Request) {
 // checkDNS validates draft DNS settings but requires referenced connection profiles to be applied.
 func (s *Server) checkDNS(w http.ResponseWriter, r *http.Request) {
 	var c model.Config
-	if err := decodeJSONRequest(w, r, maxConfigJSONBytes, &c); err != nil {
+	if err := decodeJSONRequest(w, r, daemon.MaxConfigJSONBytes, &c); err != nil {
 		writeError(w, 400, err.Error())
 		return
 	}
