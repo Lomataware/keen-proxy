@@ -33,11 +33,11 @@ On Keenetic, the Overview warns when a module needed for the saved TPROXY mode o
 
 Open **Connections**. Select a profile to inspect its settings and status. Choose **Add** to use the wizard: import a supported connection link/file or enter a supported protocol manually. Use a descriptive name and inspect the proposed protocol and endpoint before accepting.
 
-Choose **Connection on the router** to use a network interface already configured on the router, such as a native WireGuard tunnel. Select the interface and give the profile a name. KeenProxy uses the kernel interface name for routing (for example, `nwg0` or `wg0`). On Keenetic it also shows the firmware description when the local IPv4 address uniquely identifies the interface. OpenWrt and systems without matching metadata show the kernel name alone. The interface's enabled state is not a reachability result. KeenProxy does not configure or start the tunnel; test the applied profile in **Diagnostics**.
+Choose **VPN on the router** to use a tunnel already configured on the router. The wizard offers recognized tunnel interfaces, not ordinary LAN bridges or WAN interfaces. A tunnel can still be unsuitable for outbound traffic if its client/server role is not available. KeenProxy uses the kernel interface name for routing and shows a firmware description when it can match the interface unambiguously. A link being up does not prove reachability. KeenProxy does not configure or start the tunnel; apply the profile and test it in **Diagnostics**. Already saved interface bindings remain available when editing a profile.
 
-**Version:** The **Connection on the router** wizard was added after `v0.10.2`.
+**Version:** The router-interface wizard was added after `v0.10.2`.
 
-Profiles created with **Connection on the router** can route client traffic but are not DNS tunnels. DNS eligibility for other profiles depends on their outbound type and fallback chain, not on whether they bind an interface. See [DNS routing](routing.md#dns).
+Profiles created with **VPN on the router** can route client traffic but are not DNS tunnels. DNS eligibility for other profiles depends on their outbound type and fallback chain, not on whether they bind an interface. See [DNS routing](routing.md#dns).
 
 The file picker accepts `.conf`, `.txt`, `.json`, and `.vpn` up to 2 MiB. For a sing-box file with multiple profiles, choose the outbound or endpoint to import. Router DNS and routes stay under KeenProxy control. In **Failover**, choose the immediate backup and review the inherited chain. Connection parameters stay hidden until you reveal them. See [how failover works](routing.md#fallback-chains).
 
@@ -198,9 +198,56 @@ Files are limited to 2 MiB and 20,000 input entries; binary validation also boun
 
 ## 5. Choose devices and networks
 
-Open **Connections → Clients**. Network defaults apply to matching subnets; per-device entries let you select a policy for individual clients. **Split** uses selective rules, **Full** selects a default connection, and **Off** bypasses KeenProxy interception for that policy. Review both the device and network settings before Apply. When available, the device row also shows a discovered hostname and its DHCP/DNS source. A manually assigned name takes priority; searching matches either name. Discovery refreshes in the background and does not write names to configuration.
+Open **Connections → Clients**. Network defaults apply to matching subnets; per-device entries let you select a policy for individual clients. **Split** uses selective rules, **Full** uses the selected connection, and **Off** turns off participation in the routing policy. Review both the device and network settings before Apply. When available, the device row also shows a discovered hostname and its DHCP/DNS source. A manually assigned name takes priority; searching matches either name. Discovery refreshes in the background and does not write names to configuration.
+
+Expand a subnet to see its devices and how many inherit its settings. Change participation, routing mode, or connection directly in a device row to override the subnet policy for that device. **Reset to network settings** removes the override and uses the subnet's current settings. Changing the mode or connection of a device that is not participating does not turn participation on. Turning off participation is not an internet block and does not turn off DNS interception, which is configured separately. An overlapping active subnet can still intercept traffic from an Off subnet. Scanning does not create or enable device policies, and a device you explicitly turn off stays off. When you enable a subnet yourself, its policy applies to matching addresses, including devices not yet discovered.
+
+Changing only a device's connection leaves its routing mode inherited. If the same discovered IPv4 address belongs to different MACs, or one MAC is discovered at more than one IPv4 address, the panel marks the affected Full or Split override inactive. A MAC with several discovered addresses and no configured static IP has no single learned address to match, so it is listed without an IP; each of its addresses can still follow its own network policy. A manually configured static IP is not treated as a learned address, and an Off override still applies on every interface where the MAC was discovered.
 
 ![Networks and individual client policies](../assets/screenshots/en-clients.png)
+
+### Discover local networks
+
+**Clients** suggests IPv4 subnets on recognized LAN interfaces. The suggestions do not change settings. Turn on a subnet to add its interface and a split-routing policy to the shared draft. You can change the mode before Apply. Turning a subnet off does not remove the interface or disable DNS interception on it. A missing interface does not delete an existing policy, and you can still configure a subnet manually.
+
+If a discovered subnet overlaps another network or adding its interface would also activate a different policy, configure it manually instead. This avoids expanding interception beyond the selected subnet.
+
+VPN tunnels, WAN interfaces, and host-only IPv4 prefixes (`/32`) are not offered as LAN networks.
+
+### Add a VPN client network
+
+Open **VPN client networks** in **Clients** and select the interface that receives traffic from VPN clients. Review the interface's IPv4 prefixes, if available, or enter the subnet from the VPN server settings. A client address does not establish the subnet mask; KeenProxy does not assume one. Adding the subnet stages a policy with participation off and does not change ingress or DNS.
+
+KeenProxy uses firmware-reported WireGuard server information when it can match the server to a local interface. It also lists recognized tunnels already selected as ingress without claiming they are VPN servers. A peer's public endpoint is not a VPN client address.
+
+To route traffic from that subnet, explicitly [select the tunnel as ingress](#multiple-lan-interfaces) if needed, enable the subnet policy, and Apply. If no hint is available, you can still configure the interface and subnet manually. The subnet policy matches source addresses on selected ingress interfaces; it is not tied to a single interface.
+
+### Use more than one LAN interface { #multiple-lan-interfaces }
+
+In **Settings → Network and interception**, keep the primary LAN interface and add each other client-facing interface separately under **Additional ingress interfaces**. For example:
+
+```yaml
+lan:
+  interface: br0
+  additional_interfaces: [br1, br2, nwg0]
+dns:
+  listen: 0.0.0.0:5354
+```
+
+Use the router's interface names, not a comma-separated string. A configured interface can appear after KeenProxy starts. Multiple interfaces require an IPv4 wildcard DNS listener, such as `0.0.0.0:5354`; KeenProxy does not change the binding or the router firewall's access policy for you.
+
+`0.0.0.0:5354` is the default when no listener address is set. The interface list restricts interception, not direct access to the DNS listener. Keep the listener port restricted to trusted clients in the router firewall.
+
+The additional ingress picker excludes known uplinks, including bridges with a port used by the default route. In multiple-interface mode, an interface that is missing or has no IPv4 address can remain configured, but KeenProxy does not intercept on it until it is eligible. This applies to DNS interception as well as application traffic.
+If the discovered client addresses expand the interface-scoped rules beyond the firewall budget, KeenProxy rejects the new plan rather than dropping individual exclusions.
+
+The list selects where IPv4 traffic can be intercepted; it does not assign a routing policy. Add each participating IPv4 subnet under **Connections → Clients** and apply once. For clients of a WireGuard server on the router, select its ingress interface and add the tunnel subnet. Those clients can route by subnet without appearing in the MAC-based device list. Use distinct subnets if you need different policies.
+
+A MAC-based rule adds interception only on interfaces where the client address was learned. Subnet rules and static client IPs still match the source address on every configured ingress. If one of those rules independently intercepts the same IPv4 on another ingress, the routing engine cannot distinguish the two connections by ingress and may apply the same client policy. Use non-overlapping IPv4 address ranges across segments when their routing policies must differ.
+
+Keep inter-segment access rules on the router. For ordinary IPv4 TCP and UDP, including QUIC, KeenProxy skips interception for router-local addresses and directly attached destinations on configured ingress or detected non-uplink LAN bridges. It uses a snapshot of the kernel's local and main route tables, not a per-flow policy routing lookup. Route changes take effect after the next runtime check and do not undo interception of existing connections. Adding ingress does not change panel access. DNS interception and the encrypted-DNS guard are separate settings; they can apply even without a network policy.
+
+Keep a compatible YAML backup before enabling additional interfaces if you may return to a release that does not recognize `additional_interfaces`. Restore that backup or clear the list and Apply before downgrading.
 
 ## 6. Review and Apply
 

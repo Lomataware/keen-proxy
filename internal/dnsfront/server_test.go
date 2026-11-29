@@ -110,6 +110,30 @@ func TestStartAllowsImmediateCloseAndRebind(t *testing.T) {
 	}
 }
 
+func TestIPv4OnlyWildcardServesBothTransportsWithoutIPv6(t *testing.T) {
+	s := New(Config{Listen: "0.0.0.0:0", IPv4Only: true,
+		Upstreams: []model.Upstream{fakeUpstream(t, "192.0.2.53")}})
+	if err := s.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	_, port, err := net.SplitHostPort(s.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, network := range []string{"udp", "tcp"} {
+		if got := firstA(query(t, net.JoinHostPort("127.0.0.1", port), network+"4", "example.test", dns.TypeA)); got != "192.0.2.53" {
+			t.Fatalf("%s IPv4 answer = %q", network, got)
+		}
+		msg := new(dns.Msg)
+		msg.SetQuestion("example.test.", dns.TypeA)
+		client := &dns.Client{Net: network + "6", Timeout: 300 * time.Millisecond}
+		if _, _, err := client.Exchange(msg, net.JoinHostPort("::1", port)); err == nil {
+			t.Fatalf("%s unexpectedly answered over IPv6", network)
+		}
+	}
+}
+
 func TestFailoverUDPAndTCP(t *testing.T) {
 	s := startServer(t, Config{Upstreams: []model.Upstream{deadUpstream(t), fakeUpstream(t, "1.2.3.4")}})
 	for _, network := range []string{"udp", "tcp"} {

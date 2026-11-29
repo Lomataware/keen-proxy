@@ -1,47 +1,50 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { NAlert, NButton, NSelect } from 'naive-ui'
 import { useI18n } from 'vue-i18n'
 import { api } from '../api'
-import { routerInterfaceName } from '../routerInterface'
+import { canUseRouterVPN, routerVPNOptions } from '../routerInterface'
+import { store } from '../store'
 import type { RouterInterface } from '../types'
 
 const props = defineProps<{ value: string | null; retained?: string; disabled?: boolean }>()
 const emit = defineEmits<{
   'update:value': [value: string | null]
   choose: [device: RouterInterface]
+  inventory: [devices: RouterInterface[] | null]
 }>()
 const { t } = useI18n()
 const devices = ref<RouterInterface[]>()
 const loading = ref(true)
 const failed = ref(false)
+let alive = true
+onUnmounted(() => { alive = false })
 
 async function load() {
   loading.value = true
   failed.value = false
+  devices.value = undefined
+  emit('inventory', null)
   try {
-    devices.value = await api.interfaces()
+    const inventory = await api.interfaces()
+    if (!alive) return
+    devices.value = inventory
+    if (!canUseRouterVPN(inventory, props.value, props.retained, store.state.config?.lan)) emit('update:value', props.retained ?? null)
+    emit('inventory', inventory)
   } catch {
+    if (!alive) return
     failed.value = true
+    if (!canUseRouterVPN(null, props.value, props.retained)) emit('update:value', props.retained ?? null)
   } finally {
-    loading.value = false
+    if (alive) loading.value = false
   }
 }
 onMounted(load)
 
 const selected = computed(() => devices.value?.find(device => device.name === props.value))
-const options = computed(() => {
-  const choices = (devices.value ?? []).map(device => {
-    const label = routerInterfaceName(device)
-    return { value: device.name, label: label === device.name ? label : `${label} (${device.name})` }
-  })
-  // A missing saved device is still a valid way to keep the existing binding.
-  for (const value of [props.retained, props.value]) {
-    if (value && !choices.some(option => option.value === value)) choices.unshift({ value, label: value })
-  }
-  return choices
-})
+const options = computed(() => routerVPNOptions(devices.value ?? [], props.retained, store.state.config?.lan))
 function choose(value: string | null) {
+  if (!canUseRouterVPN(devices.value ?? null, value, props.retained, store.state.config?.lan)) return
   emit('update:value', value)
   const device = devices.value?.find(device => device.name === value)
   if (device) emit('choose', device)
@@ -50,13 +53,13 @@ function choose(value: string | null) {
 
 <template>
   <div class="interface-field">
-    <span>{{ t('ui.routerDevice') }}</span>
+    <span>{{ t(retained ? 'ui.routerEditDevice' : 'ui.routerDevice') }}</span>
     <NSelect
       size="large"
       :value="value"
       :options="options"
-      :aria-label="t('ui.routerDevice')"
-      :placeholder="t('ui.routerPickDevice')"
+      :aria-label="t(retained ? 'ui.routerEditDevice' : 'ui.routerDevice')"
+      :placeholder="t(retained ? 'ui.routerEditDevice' : 'ui.routerPickDevice')"
       :loading="loading"
       :disabled="disabled || loading || !options.length"
       @update:value="choose"
@@ -69,7 +72,10 @@ function choose(value: string | null) {
       {{ t(selected.up ? 'ui.routerDeviceUp' : 'ui.routerDeviceDown') }}
     </span>
     <span v-else-if="devices && value" class="muted" role="status">{{ t('ui.routerDeviceMissing') }}</span>
-    <span v-else-if="devices?.length === 0" class="muted" role="status">{{ t('ui.routerListEmpty') }}</span>
+    <span v-else-if="devices && !options.length" class="muted" role="status">
+      {{ t('ui.routerListEmpty') }}
+      <NButton size="small" :disabled="disabled || loading" @click="load">{{ t('ui.routerRetry') }}</NButton>
+    </span>
   </div>
 </template>
 

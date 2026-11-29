@@ -30,14 +30,14 @@ type gateRunner struct {
 	fail bool
 }
 
-func (g *gateRunner) Run(_ context.Context, _, _ string, args ...string) error {
-	if g.fail {
+func (g *gateRunner) Run(_ context.Context, _, name string, args ...string) error {
+	if g.fail && name == "iptables-restore" {
 		return errors.New("iptables failed")
 	}
 	// No rules are installed by this fake; deletion must report that none remain.
 	for _, arg := range args {
 		if arg == "-D" {
-			return errors.New("rule absent")
+			return &exec.ExitError{Stderr: []byte("Bad rule (does a matching rule exist in that chain?)")}
 		}
 	}
 	return nil
@@ -94,6 +94,11 @@ func newMemoryDaemon(t *testing.T, path string, run netfilter.Runner) *Daemon {
 		},
 		SingBoxLog: os.DevNull,
 	})
+	// Unit fixtures use synthetic interface names; keep them eligible unless a
+	// test installs its own topology snapshot.
+	d.readTopology = func(lan model.LAN) (netfilter.Topology, error) {
+		return netfilter.Topology{Ingress: netfilter.IngressSelection{Interfaces: lan.IngressInterfaces()}}, nil
+	}
 	return d
 }
 

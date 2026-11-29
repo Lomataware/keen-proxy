@@ -4,10 +4,10 @@ import { NModal, NCard, NTabs, NTabPane, NInput, NButton, NForm, NFormItem, NAle
 import { useI18n } from 'vue-i18n'
 import { api } from '../api'
 import { store } from '../store'
-import type { Config, Connection, LinkPreview } from '../types'
+import type { Config, Connection, LinkPreview, RouterInterface } from '../types'
 import { slugify, wireGuardToConf } from '../wgconf'
 import { connectionErrorKey, DRAFT_CHANGED, editedConnection, importConnections, manualConnection } from '../connectionDraft'
-import { boundRouterInterface, editRouterInterface } from '../routerInterface'
+import { boundRouterInterface, canUseRouterVPN, editRouterInterface } from '../routerInterface'
 import RouterInterfaceSelect from './RouterInterfaceSelect.vue'
 
 // Edit a local form copy so cancellation leaves the shared draft unchanged.
@@ -33,11 +33,15 @@ const fallback = ref<string | null>(null)
 const isEdit = computed(() => !!props.edit)
 const configuredDevice = computed(() => props.edit && boundRouterInterface(props.edit))
 const routerDevice = ref<string | null>(null)
+const routerInventory = ref<RouterInterface[] | null>(null)
+const canUseRouterDevice = computed(() => !configuredDevice.value ||
+  canUseRouterVPN(routerInventory.value, routerDevice.value, configuredDevice.value, store.state.config?.lan))
 
 let saveGeneration = 0
 let committed = false
 onUnmounted(() => { saveGeneration++ })
 watch(() => props.show, (open) => {
+  routerInventory.value = null
   if (!open) {
     saveGeneration++
     return
@@ -106,7 +110,7 @@ function build(): Connection {
 
 // Validate a copied draft before replacing or appending the profile. Apply stays separate.
 async function save() {
-  if (busy.value || committed) return
+  if (busy.value || committed || !canUseRouterDevice.value) return
   busy.value = true
   error.value = ''
   const generation = ++saveGeneration
@@ -152,7 +156,7 @@ async function save() {
         generation !== saveGeneration || !props.show || props.edit !== edit ||
         store.state.config !== config || awgText.value !== text || wgText.value !== wgSnap ||
         id.value !== idSnap || name.value !== nameSnap || tab.value !== tabSnap ||
-        routerDevice.value !== deviceSnap
+        routerDevice.value !== deviceSnap || !canUseRouterDevice.value
       ) throw new Error(DRAFT_CHANGED)
     }
     if (store.state.config !== config || !props.show || props.edit !== edit) throw new Error(DRAFT_CHANGED)
@@ -202,6 +206,7 @@ function renameTarget(from: string, to: string, cfg = store.state.config!) {
         v-model:value="routerDevice"
         :retained="configuredDevice"
         :disabled="busy"
+        @inventory="routerInventory = $event"
       />
       <NButton v-if="isEdit && !configuredDevice" block @click="revealed=!revealed">{{revealed?t('ui.hide'):t('ui.reveal')}}</NButton>
       <p v-if="isEdit && !configuredDevice && !revealed" class="hint">{{t('ui.secret')}}</p>
@@ -267,7 +272,7 @@ function renameTarget(from: string, to: string, cfg = store.state.config!) {
       <template #footer>
         <NSpace justify="end">
           <NButton :disabled="busy" @click="emit('update:show', false)">{{ t('common.cancel') }}</NButton>
-          <NButton type="primary" :disabled="!id || busy" :loading="busy" @click="save">{{ isEdit ? t('common.save') : t('common.add') }}</NButton>
+          <NButton type="primary" :disabled="!id || busy || !canUseRouterDevice" :loading="busy" @click="save">{{ isEdit ? t('common.save') : t('common.add') }}</NButton>
         </NSpace>
       </template>
     </NCard>

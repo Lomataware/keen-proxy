@@ -1,8 +1,8 @@
-import { computed, reactive, ref } from 'vue'
+import { computed, reactive, ref, toRaw } from 'vue'
 import { api } from './api'
 import { dnsUpstreamsIncomplete } from './dnsSettings'
 import { t } from './i18n'
-import type { Config, Device, Status } from './types'
+import type { Client, Config, Device, Status } from './types'
 
 // All screens edit this shared draft; Apply sends it in one daemon reload.
 const state = reactive({
@@ -16,8 +16,35 @@ const state = reactive({
 })
 let statusRequest = 0
 let statusSettled = 0
+let devicesRequest = 0
 let pendingApply: Promise<void> | undefined
 let draftSession = 0
+
+// A client row created only by the routing editor for a discovered MAC is
+// removable until it is saved or edited as a device. This provenance never
+// enters the configuration payload.
+const editorOnlyClients = new WeakSet<Client>()
+
+export function markEditorOnlyClient(client: Client) {
+  editorOnlyClients.add(toRaw(client))
+}
+
+export function markConfiguredClient(client: Client) {
+  editorOnlyClients.delete(toRaw(client))
+}
+
+export function isEditorOnlyClient(client: Client) {
+  return editorOnlyClients.has(toRaw(client))
+}
+
+function sameIngress(a: Config['lan'], b: Config['lan']) {
+  // WAN is excluded from eligible ingress, so changing it can change the
+  // active interface set even when the configured LAN names stay the same.
+  if (a.interface !== b.interface || a.wan !== b.wan) return false
+  const left = new Set(a.additional_interfaces ?? [])
+  const right = new Set(b.additional_interfaces ?? [])
+  return left.size === right.size && [...left].every(name => right.has(name))
+}
 
 const invalidDNSUpstreams = computed(() => state.config !== null && dnsUpstreamsIncomplete(
   state.config.dns.upstreams,
@@ -38,6 +65,7 @@ export function normalize(c: Config): Config {
   c.networks ??= []
   c.clients ??= []
   c.dns.upstreams ??= []
+  if (c.lan.additional_interfaces?.length === 0) delete c.lan.additional_interfaces
   for (const g of c.groups) g.entries ??= []
   for (const preset of c.local_presets ?? []) preset.entries ??= []
   c.filters ??= { sources:[],exceptions:[] }
@@ -111,7 +139,11 @@ export const store = {
   },
 
   async refreshDevices() {
-    state.devices = await api.devices()
+    const request = ++devicesRequest
+    const devices = await api.devices()
+    // A response that started earlier must not overwrite a newer snapshot.
+    if (request !== devicesRequest) return
+    state.devices = devices
   },
 
   // Advance the saved baseline on success, without overwriting edits made after send.
@@ -120,6 +152,9 @@ export const store = {
     if (!state.config || state.applying) return Promise.resolve()
     if (invalidDNSUpstreams.value) return Promise.reject(new Error(t('settings.dnsUpstreamsRequired')))
     const sent = JSON.stringify(state.config)
+    const sentClients = state.config.clients ? [...state.config.clients] : []
+    // Compare ingress with the pre-Apply baseline, not with newer draft edits.
+    const previousLAN = state.saved ? (JSON.parse(state.saved) as Config).lan : undefined
     const sessionAtApply = draftSession
     state.applying = true
     state.error = ''
@@ -130,6 +165,11 @@ export const store = {
       const unchanged = JSON.stringify(state.config) === sent
       state.saved = JSON.stringify(cfg)
       if (unchanged) state.config = cfg
+      // Rows included in this successful save are configured devices now.
+      for (const client of sentClients) markConfiguredClient(client)
+      if (!previousLAN || !sameIngress(previousLAN, cfg.lan)) {
+        void this.refreshDevices().catch(() => {}) // A failed refresh is not a failed save.
+      }
       void this.refreshStatus().catch(() => {}) // A failed refresh is not a failed save.
     }).catch((e) => {
       if (sessionAtApply === draftSession) state.error = (e as Error).message

@@ -14,7 +14,7 @@
       "https://dns.quad9.net/dns-query"
     ],
     "bootstrap": {"one.one.one.one": "1.1.1.1", "dns.quad9.net": "9.9.9.9"},
-    "listen": "127.0.0.1:5353",
+    "listen": "0.0.0.0:5354",
     "fallback": "",
     "route": "direct",
     "bypass_sources": ["192.0.2.53"]
@@ -122,7 +122,7 @@
     },
     {
       "name": "Guest LAN",
-      "cidr": "10.1.30.0/24",
+      "cidr": "192.168.50.0/24",
       "mode": "off"
     }
   ],

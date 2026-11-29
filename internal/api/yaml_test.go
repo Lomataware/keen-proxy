@@ -50,6 +50,47 @@ func TestYAMLPreviewAndExport(t *testing.T) {
 	}
 }
 
+func TestAdditionalLANInterfacesAPIAndBackup(t *testing.T) {
+	s, d := newServer()
+	h := s.Handler()
+	preview := do(t, h, "POST", "/api/config/import", `{"yaml":"lan: {interface: br0, additional_interfaces: [guest-private, nwg0]}"}`, "secret", lan)
+	if preview.Code != http.StatusOK || d.applied != nil {
+		t.Fatalf("preview: %d %s", preview.Code, preview.Body)
+	}
+	configJSON := preview.Body.String()
+	if w := do(t, h, "POST", "/api/config/validate", configJSON, "secret", lan); w.Code != http.StatusOK {
+		t.Fatalf("validate: %d %s", w.Code, w.Body)
+	}
+	if w := do(t, h, "PUT", "/api/config", configJSON, "secret", lan); w.Code != http.StatusOK {
+		t.Fatalf("apply: %d %s", w.Code, w.Body)
+	}
+	want := []string{"guest-private", "nwg0"}
+	current := do(t, h, "GET", "/api/config", "", "secret", lan)
+	var cfg model.Config
+	if err := json.Unmarshal(current.Body.Bytes(), &cfg); current.Code != http.StatusOK || err != nil || !slices.Equal(cfg.LAN.AdditionalInterfaces, want) {
+		t.Fatalf("GET: %d %s (%v)", current.Code, current.Body, err)
+	}
+	backup := do(t, h, "GET", "/api/config/yaml", "", "secret", lan)
+	restored, err := model.Parse(backup.Body.Bytes())
+	if backup.Code != http.StatusOK || err != nil || !slices.Equal(restored.LAN.AdditionalInterfaces, want) {
+		t.Fatalf("full backup: %d %s (%v)", backup.Code, backup.Body, err)
+	}
+	support := do(t, h, "GET", "/api/config/yaml?redacted=1", "", "secret", lan)
+	if raw := support.Body.String(); support.Code != http.StatusOK || strings.Contains(raw, want[0]) ||
+		strings.Contains(raw, want[1]) || strings.Contains(raw, "br0") ||
+		!strings.Contains(raw, "interface:2") || !strings.Contains(raw, "interface:3") {
+		t.Fatalf("support export: %d %s", support.Code, support.Body)
+	}
+	bad := do(t, h, "PUT", "/api/config", `{"lan":{"interface":"br0,br1"}}`, "secret", lan)
+	if bad.Code != http.StatusUnprocessableEntity || !slices.Equal(d.Config().LAN.AdditionalInterfaces, want) {
+		t.Fatalf("bad scalar changed live config: %d %s", bad.Code, bad.Body)
+	}
+	cleared := do(t, h, "PUT", "/api/config", `{"lan":{"interface":"br0","additional_interfaces":[]}}`, "secret", lan)
+	if cleared.Code != http.StatusOK || strings.Contains(cleared.Body.String(), "additional_interfaces") {
+		t.Fatalf("clear: %d %s", cleared.Code, cleared.Body)
+	}
+}
+
 func TestDNSBypassSourcesApplyAndExport(t *testing.T) {
 	s, d := newServer()
 	h := s.Handler()
@@ -343,4 +384,27 @@ func yamlImportRequest(body io.Reader, token string) *http.Request {
 	r.Header.Set("Authorization", "Bearer "+token)
 	r.Header.Set("Content-Type", "application/yaml; charset=utf-8")
 	return r
+}
+
+func TestRedactedYAMLAliasesNetworkNames(t *testing.T) {
+	s, d := newServer()
+	d.cfg.Networks = []model.Network{
+		{Name: "br-wan", CIDR: "192.0.2.0/24", Mode: model.ModeSplit},
+	}
+	d.cfg.LAN.AdditionalInterfaces = []string{"br-wan"}
+	w := do(t, s.Handler(), "GET", "/api/config/yaml?redacted=1", "", "secret", lan)
+	if w.Code != http.StatusOK {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	body := w.Body.String()
+	if strings.Contains(body, "br-wan") {
+		t.Fatalf("redacted YAML leaked network name: %s", body)
+	}
+	if !strings.Contains(body, "network:") {
+		t.Fatalf("redacted YAML did not alias network name: %s", body)
+	}
+	backup := do(t, s.Handler(), "GET", "/api/config/yaml", "", "secret", lan)
+	if !strings.Contains(backup.Body.String(), "br-wan") {
+		t.Fatalf("backup lost network name: %s", backup.Body.String())
+	}
 }
