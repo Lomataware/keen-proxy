@@ -99,3 +99,24 @@ func TestHostsTotalCountsFilteredMatchesBeforeLimit(t *testing.T) {
 		t.Fatalf("all: total %d, %d rows", total, len(all))
 	}
 }
+
+func TestHasActive(t *testing.T) {
+	tr := NewTracker()
+	if tr.HasActive("fi") {
+		t.Error("empty tracker reports an active tag")
+	}
+	a, b := net.Pipe()
+	defer b.Close()
+	meta := adapter.InboundContext{Destination: M.SocksaddrFrom(netip.MustParseAddr("198.51.100.9"), 443)}
+	c := tr.RoutedConnection(context.Background(), a, meta, nil, fakeOut{tag: "fi"})
+	if !tr.HasActive("fi") {
+		t.Error("live flow not reported active")
+	}
+	if tr.HasActive("other") {
+		t.Error("unrelated tag reported active")
+	}
+	c.Close()
+	if tr.HasActive("fi") {
+		t.Error("closed flow still reported active")
+	}
+}

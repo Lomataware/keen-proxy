@@ -4,6 +4,7 @@ package engine
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 
@@ -11,6 +12,26 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/option"
 )
+
+// ErrRestartDeferred reports that a gated restart was aborted because live
+// traffic appeared while the new instance was being prepared. The running
+// instance is left untouched.
+var ErrRestartDeferred = errors.New("engine restart deferred: live traffic appeared")
+
+type restartGateKey struct{}
+
+// WithRestartGate attaches a gate that ApplyCtx consults immediately before
+// closing the old instance. Returning false aborts the restart with
+// ErrRestartDeferred, so a refresh never closes flows that started while the
+// new core was being built.
+func WithRestartGate(ctx context.Context, gate func() bool) context.Context {
+	return context.WithValue(ctx, restartGateKey{}, gate)
+}
+
+func restartGate(ctx context.Context) func() bool {
+	gate, _ := ctx.Value(restartGateKey{}).(func() bool)
+	return gate
+}
 
 // Engine owns the embedded sing-box instance and serializes lifecycle operations.
 type Engine struct {
@@ -29,6 +50,11 @@ type Engine struct {
 // Apply starts sing-box or restarts it when configuration changes. It reports
 // whether a new instance was started.
 func (e *Engine) Apply(config []byte) (bool, error) {
+	return e.ApplyCtx(context.Background(), config)
+}
+
+// ApplyCtx is Apply with a caller context that may carry a restart gate.
+func (e *Engine) ApplyCtx(callCtx context.Context, config []byte) (bool, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.box != nil && bytes.Equal(e.current, config) {
@@ -53,6 +79,15 @@ func (e *Engine) Apply(config []byte) (bool, error) {
 	}
 	if e.Tracker != nil {
 		instance.Router().AppendTracker(e.Tracker)
+	}
+	// Re-check the idle gate as late as possible: flows admitted while the
+	// new instance was being built must not be closed by this swap.
+	if e.box != nil {
+		if gate := restartGate(callCtx); gate != nil && !gate() {
+			instance.Close()
+			cancel()
+			return false, ErrRestartDeferred
+		}
 	}
 	// Close the old instance first because both instances bind the same ports.
 	e.closeLocked()

@@ -338,16 +338,23 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 	activation := d.startupBlocked
 	neighbors := d.neighbors
 	if err := d.applyLocked(ctx, cfg); err != nil {
+		// A deferred idle-gate restart is not a failure: the old core kept
+		// running and the subscription retries on its next tick.
+		deferred := errors.Is(err, engine.ErrRestartDeferred)
 		details := err.Error()
 		restore := journalRestoreFailure(err)
 		var rollbackRestore *journal.RestoreDiagnostic
 		if activation != nil {
-			d.log.Error("configuration failed to activate, interception remains inactive", "err", err)
+			if !deferred {
+				d.log.Error("configuration failed to activate, interception remains inactive", "err", err)
+			}
 			d.restoreInactiveLocked(prev)
 			d.neighbors = neighbors
 			details += "; interception remains inactive"
 		} else if prev != nil {
-			d.log.Error("new configuration failed to apply, restoring previous configuration", "err", err)
+			if !deferred {
+				d.log.Error("new configuration failed to apply, restoring previous configuration", "err", err)
+			}
 			// The request may have been canceled after changing interception.
 			parent := d.runCtx
 			if parent == nil {
@@ -364,11 +371,13 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 				details += "; previous configuration restored"
 			}
 		}
-		entry := journal.Entry{Actor: by, Action: "Configuration apply failed", Target: "config", Result: "error", Details: details + from}
-		if restore != nil || rollbackRestore != nil {
-			entry.FirewallApply = &journal.FirewallApplyDiagnostic{Restore: restore, RollbackRestore: rollbackRestore}
+		if !deferred {
+			entry := journal.Entry{Actor: by, Action: "Configuration apply failed", Target: "config", Result: "error", Details: details + from}
+			if restore != nil || rollbackRestore != nil {
+				entry.FirewallApply = &journal.FirewallApplyDiagnostic{Restore: restore, RollbackRestore: rollbackRestore}
+			}
+			d.auditEntry(entry)
 		}
-		d.auditEntry(entry)
 		return err
 	}
 	if activation != nil {
@@ -544,7 +553,7 @@ func (d *Daemon) applyLocked(ctx context.Context, cfg *model.Config) error {
 	if err != nil {
 		return err
 	}
-	if restarted, err := d.eng.Apply(out.SingBox); err != nil {
+	if restarted, err := d.eng.ApplyCtx(ctx, out.SingBox); err != nil {
 		return err
 	} else if restarted && prev != nil && d.startupBlocked == nil {
 		d.coreRestarted = true

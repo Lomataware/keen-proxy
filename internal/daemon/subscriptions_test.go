@@ -4,16 +4,27 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	M "github.com/sagernet/sing/common/metadata"
 	"github.com/ordo-systems/keen-proxy/internal/compile"
 	"github.com/ordo-systems/keen-proxy/internal/model"
 	"github.com/ordo-systems/keen-proxy/internal/subscription"
 )
+
+type tagOutbound struct {
+	adapter.Outbound
+	tag string
+}
+
+func (o tagOutbound) Tag() string { return o.tag }
 
 func TestPickSubscriptionManual(t *testing.T) {
 	sc := compile.SubscriptionChain{ID: "feed", Mode: model.SubscriptionManual, Selected: "feed-b", Members: []string{"feed-a", "feed-b"}}
@@ -354,8 +365,8 @@ func TestRefreshRejectedByValidationKeepsConfig(t *testing.T) {
 	if !changed {
 		t.Fatal("materialization must report a change")
 	}
-	if err := d.applySubscriptionConfigLocked(context.Background(), next, "feed", "periodic"); err == nil {
-		t.Fatal("validation must reject the shadowtls member for strict DNS")
+	if err := d.applySubscriptionConfigLocked(context.Background(), next, "feed", "periodic", nil); !errors.Is(err, errInvalidRevision) {
+		t.Fatalf("validation must reject the shadowtls member for strict DNS, got %v", err)
 	}
 	if d.cfg != cfg {
 		t.Error("rejected refresh replaced the live config")
@@ -391,8 +402,8 @@ func TestApplyPendingSubscription(t *testing.T) {
 		t.Error("apply without a staged update accepted")
 	}
 	// Stage a candidate that validation rejects: the override must return the
-	// real failure, keep the staged list, and consume the force flag so later
-	// automatic retries wait for an idle window again.
+	// real failure and discard the revision with backoff, so a deterministically
+	// invalid feed cannot block future fetches; the live config stays untouched.
 	st := d.subStateLocked("feed")
 	st.pending = &pendingSubscriptionUpdate{
 		servers: []subscription.Server{{Name: "st", Outbound: map[string]any{"type": "shadowtls", "server": "st.example", "server_port": 443, "version": 3, "password": "pw"}}},
@@ -402,8 +413,28 @@ func TestApplyPendingSubscription(t *testing.T) {
 	if err := d.ApplyPendingSubscription(ctx, "feed"); err == nil {
 		t.Fatal("invalid staged candidate must fail")
 	}
+	if st.pending != nil {
+		t.Fatal("deterministically invalid revision must be discarded, not retried forever")
+	}
+	if st.err == "" {
+		t.Error("rejection must stay observable in status")
+	}
+	if !time.Now().Before(st.nextRetry) {
+		t.Error("rejection must back off the next fetch")
+	}
+	if d.cfg != cfg {
+		t.Error("failed apply replaced the live config")
+	}
+	// A transient failure instead keeps the staged list and consumes the force
+	// flag so later automatic retries wait for an idle window again.
+	st.pending = &pendingSubscriptionUpdate{servers: parseServers(t, linkA, linkB), since: time.Now(), reason: "manual", force: true}
+	d.closed = true
+	if err := d.applyPendingLocked(ctx, "feed"); err == nil {
+		t.Fatal("stopping daemon must fail the apply")
+	}
+	d.closed = false
 	if st.pending == nil {
-		t.Fatal("failed apply dropped the staged list")
+		t.Fatal("transient failure dropped the staged list")
 	}
 	if st.pending.force {
 		t.Error("force survived the failed attempt into automatic retries")
@@ -440,5 +471,94 @@ func TestSubscriptionInUseAndDown(t *testing.T) {
 	d.health["feed-b"].record(true, 10*time.Millisecond, "", now)
 	if d.subscriptionDownLocked("feed", now) {
 		t.Error("one responsive member means not down")
+	}
+}
+
+func TestInvalidRevisionRecoveryViaTick(t *testing.T) {
+	dir := t.TempDir()
+	d := New(Options{RuleSetDir: dir, ConfigPath: filepath.Join(dir, "config.yaml")})
+	cfg := stageConfig()
+	cfg.DNS.Route = "connection"
+	cfg.DNS.Connection = "feed"
+	cfg.DNS.Failure = "strict"
+	cfg.DNS.Upstreams = []string{"https://dns.example/dns-query"}
+	cfg.DNS.Bootstrap = map[string]string{"dns.example": "127.0.0.1"}
+	cfg.Defaults()
+	d.cfg = cfg
+	ctx := context.Background()
+
+	// The provider first publishes a list that strict DNS forbids: the tick
+	// must discard it with backoff instead of retrying it forever.
+	st := d.subStateLocked("feed")
+	st.pending = &pendingSubscriptionUpdate{
+		servers: []subscription.Server{{Name: "st", Outbound: map[string]any{"type": "shadowtls", "server": "st.example", "server_port": 443, "version": 3, "password": "pw"}}},
+		since:   time.Now(),
+		reason:  "periodic",
+	}
+	d.subscriptionTick(ctx)
+	if st.pending != nil {
+		t.Fatal("invalid revision must be discarded by the tick")
+	}
+	if st.err == "" || !time.Now().Before(st.nextRetry) {
+		t.Fatalf("rejection must be observable and backed off: err=%q retry=%v", st.err, st.nextRetry)
+	}
+	if d.cfg != cfg {
+		t.Fatal("rejected revision replaced the live config")
+	}
+
+	// Once the backoff expires the fetch scheduler is eligible again; the
+	// valid revision the provider publishes next stages and applies normally.
+	st.nextRetry = time.Now().Add(-time.Second)
+	st.pending = &pendingSubscriptionUpdate{servers: parseServers(t, linkA, linkB), since: time.Now(), reason: "periodic"}
+	d.subscriptionTick(ctx)
+	if st.pending != nil {
+		t.Fatalf("valid revision must apply after recovery: err=%q", st.err)
+	}
+	if st.err != "" {
+		t.Errorf("recovery left an error: %q", st.err)
+	}
+	if len(d.cfg.SubscriptionMembers("feed")) != 2 {
+		t.Errorf("recovered config members: %v", d.cfg.SubscriptionMembers("feed"))
+	}
+	if _, err := os.Stat(filepath.Join(dir, "config.yaml")); err != nil {
+		t.Errorf("recovered config not persisted: %v", err)
+	}
+}
+
+func TestIdleGateProtectsFlowsOnDownMembers(t *testing.T) {
+	d := New(Options{RuleSetDir: t.TempDir()})
+	cfg := stageConfig()
+	cfg, _ = stageRefreshedConfig(cfg, "feed", parseServers(t, linkA, linkB))
+	cfg.Defaults()
+	d.cfg = cfg
+	members := cfg.SubscriptionMembers("feed")
+	now := time.Now()
+	for _, m := range members {
+		d.health[m] = &health{}
+		d.health[m].record(false, 0, "timeout", now.Add(-2*time.Minute))
+	}
+	if !d.subscriptionDownLocked("feed", now) {
+		t.Fatal("all members must report down")
+	}
+	// A call through a probe-down member is still live: it must block the
+	// refresh instead of being excluded as dead.
+	client, inbound := net.Pipe()
+	defer client.Close()
+	meta := adapter.InboundContext{Destination: M.SocksaddrFrom(netip.MustParseAddr("198.51.100.7"), 443)}
+	flow := d.stats.RoutedConnection(context.Background(), inbound, meta, nil, tagOutbound{tag: members[0]})
+	st := d.subStateLocked("feed")
+	rotated := "vless://99999999-8888-7777-6666-555555555555@a.example:443?security=tls#A2"
+	st.pending = &pendingSubscriptionUpdate{servers: parseServers(t, rotated, linkB), since: time.Now(), reason: "periodic"}
+	d.applyPendingLocked(context.Background(), "feed")
+	if st.pending == nil {
+		t.Fatal("live flow through a probe-down member must block the apply")
+	}
+	if d.cfg != cfg {
+		t.Error("blocked apply changed the live config")
+	}
+	// Once the flow closes the member counts as idle again.
+	flow.Close()
+	if d.stats.HasActive(members[0]) || d.stats.ActiveCount(nil) != 0 {
+		t.Error("closed flow still counted as active")
 	}
 }

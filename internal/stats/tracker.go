@@ -337,6 +337,18 @@ func (t *Tracker) ActiveCount(exclude map[string]bool) int {
 	return n
 }
 
+// HasActive reports whether tag currently carries at least one live flow.
+func (t *Tracker) HasActive(tag string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for c := range t.active {
+		if c.out.tag == tag {
+			return true
+		}
+	}
+	return false
+}
+
 // Hosts returns the busiest filtered hosts for one outbound and the number of
 // hosts matching the query before the limit, so callers can tell whether more exist.
 func (t *Tracker) Hosts(tag, query string, limit int) (list []Host, total int) {

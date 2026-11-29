@@ -3,15 +3,22 @@ package daemon
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"sort"
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/compile"
+	"github.com/ordo-systems/keen-proxy/internal/engine"
 	"github.com/ordo-systems/keen-proxy/internal/model"
 	"github.com/ordo-systems/keen-proxy/internal/subscription"
 )
+
+// errInvalidRevision marks a staged feed that cannot apply against the
+// current config. Retrying it every tick would block all future fetches, so
+// it is discarded with backoff instead.
+var errInvalidRevision = errors.New("invalid subscription revision")
 
 // subState tracks fetch outcomes and a staged update for one subscription.
 type subState struct {
@@ -231,41 +238,64 @@ func fetchBackoff(failures int) time.Duration {
 
 // applyPendingLocked applies a staged update once no live connection would be
 // dropped. Metadata-only updates compile to identical engine input and apply
-// immediately. When every member is down, connections through them are already
-// dead and only unrelated traffic delays the restart.
-func (d *Daemon) applyPendingLocked(ctx context.Context, id string) {
+// immediately. When every member is down, only members without live flows are
+// excluded: a failed probe does not prove an established call is dead.
+func (d *Daemon) applyPendingLocked(ctx context.Context, id string) error {
 	st := d.subs[id]
 	if st == nil || st.pending == nil {
-		return
+		return nil
 	}
 	p := st.pending
 	// Rebase onto the current config so concurrent user edits survive.
 	next, changed := stageRefreshedConfig(d.cfg, id, p.servers)
 	if !changed {
 		st.pending = nil
-		return
+		return nil
 	}
+	var gate func() bool
 	if !p.force && d.engineInputChangedLocked(next) {
 		now := time.Now()
 		var exclude map[string]bool
 		if d.subscriptionDownLocked(id, now) {
 			exclude = map[string]bool{}
 			for _, m := range d.cfg.ActiveSubscriptionMembers(id) {
-				exclude[m] = true
+				if !d.stats.HasActive(m) {
+					exclude[m] = true
+				}
 			}
 		}
 		if d.stats.ActiveCount(exclude) > 0 {
-			return
+			return nil
 		}
+		// The count is a snapshot, not an admission barrier: flows can start
+		// while the new core is built, so the engine re-checks right before
+		// closing the old one and defers the swap if traffic appeared.
+		gate = func() bool { return d.stats.ActiveCount(exclude) == 0 }
 	}
 	st.pending = nil
-	if err := d.applySubscriptionConfigLocked(ctx, next, id, p.reason); err != nil {
+	if err := d.applySubscriptionConfigLocked(ctx, next, id, p.reason, gate); err != nil {
+		if errors.Is(err, engine.ErrRestartDeferred) {
+			// The old core kept running; retry the same revision next tick.
+			st.pending = p
+			return nil
+		}
 		st.err = err.Error()
+		if errors.Is(err, errInvalidRevision) {
+			// Keep the last good config and leave the next fetch eligible;
+			// retrying a deterministically invalid revision would jam the
+			// scheduler even after the provider publishes a valid list.
+			st.failures++
+			st.nextRetry = time.Now().Add(fetchBackoff(st.failures))
+			d.audit("subscription", "Subscription update rejected", id, "error", err.Error())
+			return err
+		}
 		// A failed forced attempt must not carry permission to interrupt
 		// live traffic into later automatic retries.
 		p.force = false
 		st.pending = p // retry on the next tick
+		return err
 	}
+	return nil
 }
 
 // ApplyPendingSubscription applies the staged server list now, bypassing the
@@ -286,11 +316,10 @@ func (d *Daemon) ApplyPendingSubscription(ctx context.Context, id string) error 
 		return fmt.Errorf("subscription %q has no pending update", id)
 	}
 	st.pending.force = true
-	d.applyPendingLocked(ctx, id)
+	if err := d.applyPendingLocked(ctx, id); err != nil {
+		return err
+	}
 	if st.pending != nil {
-		if st.err != "" {
-			return fmt.Errorf("%s", st.err)
-		}
 		return fmt.Errorf("subscription %q update is still pending", id)
 	}
 	return nil
@@ -311,15 +340,16 @@ func (d *Daemon) engineInputChangedLocked(next *model.Config) bool {
 }
 
 // applySubscriptionConfigLocked applies and saves a refreshed configuration.
-func (d *Daemon) applySubscriptionConfigLocked(ctx context.Context, cfg *model.Config, id, reason string) error {
+// gate, when set, is re-checked by the engine right before the core swap.
+func (d *Daemon) applySubscriptionConfigLocked(ctx context.Context, cfg *model.Config, id, reason string, gate func() bool) error {
 	// Compile assumes Validate already ran; a feed can materialize members
 	// that are engine-valid but forbidden for the current routing targets,
 	// and persisting those would break the next startup.
 	if err := cfg.Validate(); err != nil {
-		return err
+		return fmt.Errorf("%w: %v", errInvalidRevision, err)
 	}
 	if _, err := compile.Compile(compile.Input{Config: cfg, RuleSetDir: d.opt.RuleSetDir}); err != nil {
-		return err
+		return fmt.Errorf("%w: %v", errInvalidRevision, err)
 	}
 	parent := d.runCtx
 	if parent == nil {
@@ -327,6 +357,9 @@ func (d *Daemon) applySubscriptionConfigLocked(ctx context.Context, cfg *model.C
 	}
 	actx, cancel := context.WithTimeout(parent, time.Minute)
 	defer cancel()
+	if gate != nil {
+		actx = engine.WithRestartGate(actx, gate)
+	}
 	actx = WithActor(actx, Actor{Who: "subscription", From: id})
 	if err := d.applyConfigLocked(actx, cfg, true); err != nil {
 		return err
