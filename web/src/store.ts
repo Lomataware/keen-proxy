@@ -1,5 +1,6 @@
 import { computed, reactive, ref, toRaw } from 'vue'
 import { api } from './api'
+import { ApiError } from './apiError'
 import { dnsUpstreamsIncomplete } from './dnsSettings'
 import { t } from './i18n'
 import type { Client, Config, Device, Status } from './types'
@@ -165,7 +166,15 @@ export const store = {
       const cfg = normalize(result)
       const unchanged = JSON.stringify(state.config) === sent
       state.saved = JSON.stringify(cfg)
-      if (unchanged) state.config = cfg
+      if (unchanged) {
+        state.config = cfg
+      } else if (state.config) {
+        // Edits made after send are the operator's own on top of the snapshot
+        // we just saved: rebase their revision so the next Apply is not stale.
+        // A background rotation seen by polling keeps the draft's old revision
+        // and is rejected with 409 instead of restoring old credentials.
+        state.config.revision = cfg.revision
+      }
       // Rows included in this successful save are configured devices now.
       for (const client of sentClients) markConfiguredClient(client)
       if (!previousLAN || !sameIngress(previousLAN, cfg.lan)) {
@@ -173,7 +182,9 @@ export const store = {
       }
       void this.refreshStatus().catch(() => {}) // A failed refresh is not a failed save.
     }).catch((e) => {
-      if (sessionAtApply === draftSession) state.error = (e as Error).message
+      if (sessionAtApply === draftSession) {
+        state.error = e instanceof ApiError && e.status === 409 ? t('settings.staleConfig') : (e as Error).message
+      }
       throw e
     }).finally(() => {
       pendingApply = undefined

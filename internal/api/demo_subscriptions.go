@@ -13,7 +13,7 @@ import (
 )
 
 // RefreshSubscription simulates a feed refresh without network access.
-func (d *Demo) RefreshSubscription(_ context.Context, id string, _ bool) error {
+func (d *Demo) RefreshSubscription(_ context.Context, id string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.cfg.SubscriptionByID(id) == nil {
@@ -24,7 +24,7 @@ func (d *Demo) RefreshSubscription(_ context.Context, id string, _ bool) error {
 }
 
 // ApplyPendingSubscription reports that the demo never stages feed updates.
-func (d *Demo) ApplyPendingSubscription(_ context.Context, id string) error {
+func (d *Demo) ApplyPendingSubscription(_ context.Context, id, _ string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.cfg.SubscriptionByID(id) == nil {

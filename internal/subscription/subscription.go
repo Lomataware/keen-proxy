@@ -4,6 +4,7 @@
 package subscription
 
 import (
+	"bufio"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -49,8 +50,12 @@ func Parse(body []byte) ([]Server, error) {
 	}
 	var out []Server
 	seen := map[string]bool{}
-	for _, line := range strings.Split(text, "\n") {
-		line = strings.TrimSpace(line)
+	// Scan line by line so the server cap bounds work on hostile feeds too;
+	// splitting the whole body first would allocate one entry per line.
+	sc := bufio.NewScanner(strings.NewReader(text))
+	sc.Buffer(make([]byte, 0, 64<<10), 1<<20)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
 		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "//") {
 			continue
 		}
@@ -100,59 +105,112 @@ func decodeBase64(text string) (string, bool) {
 	return "", false
 }
 
-// groupTypes are sing-box outbound types that never describe a proxy server.
-var groupTypes = map[string]bool{
-	"direct": true, "block": true, "dns": true, "selector": true, "urltest": true, "wireguard": true,
-}
+// maxJSONEntries bounds how many entries one feed may make the parser scan,
+// so a hostile document cannot burn CPU far beyond the server cap.
+const maxJSONEntries = 4096
 
+// parseJSON streams one outbound at a time through the profile allowlist.
+// Decoding the whole document first would let an 8 MiB feed allocate far more
+// than its wire size in router memory; unsupported types are skipped, never
+// forwarded to the engine.
 func parseJSON(text string) ([]Server, error) {
-	var doc any
-	if err := json.Unmarshal([]byte(text), &doc); err != nil {
+	dec := json.NewDecoder(strings.NewReader(text))
+	tok, err := dec.Token()
+	if err != nil {
 		return nil, fmt.Errorf("subscription JSON: %w", err)
 	}
-	var items []any
-	switch v := doc.(type) {
-	case []any:
-		items = v
-	case map[string]any:
-		items, _ = v["outbounds"].([]any)
-		if items == nil {
-			return nil, fmt.Errorf("subscription JSON has no outbounds array")
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return nil, fmt.Errorf("subscription JSON must be an outbound array or an object with outbounds")
+	}
+	switch delim {
+	case '[':
+		return parseJSONEntries(dec)
+	case '{':
+		for dec.More() {
+			keyTok, err := dec.Token()
+			if err != nil {
+				return nil, fmt.Errorf("subscription JSON: %w", err)
+			}
+			key, _ := keyTok.(string)
+			if key == "outbounds" {
+				arrTok, err := dec.Token()
+				if err != nil {
+					return nil, fmt.Errorf("subscription JSON: %w", err)
+				}
+				if d, ok := arrTok.(json.Delim); !ok || d != '[' {
+					return nil, fmt.Errorf("subscription JSON outbounds must be an array")
+				}
+				return parseJSONEntries(dec)
+			}
+			if err := skipJSONValue(dec); err != nil {
+				return nil, fmt.Errorf("subscription JSON: %w", err)
+			}
 		}
+		return nil, fmt.Errorf("subscription JSON has no outbounds array")
 	default:
 		return nil, fmt.Errorf("subscription JSON must be an outbound array or an object with outbounds")
 	}
+}
+
+func parseJSONEntries(dec *json.Decoder) ([]Server, error) {
 	var out []Server
 	seen := map[string]bool{}
-	for _, item := range items {
+	scanned := 0
+	for dec.More() {
+		if scanned >= maxJSONEntries {
+			break
+		}
+		scanned++
+		var item any
+		if err := dec.Decode(&item); err != nil {
+			return nil, fmt.Errorf("subscription JSON: %w", err)
+		}
 		o, ok := item.(map[string]any)
 		if !ok {
 			continue
 		}
-		typ, _ := o["type"].(string)
-		if typ == "" || groupTypes[typ] {
-			continue
-		}
 		name, _ := o["tag"].(string)
-		delete(o, "tag")
-		raw, err := json.Marshal(o)
-		if err != nil {
+		clean, ok := sanitizeOutbound(o)
+		if !ok {
 			continue
 		}
-		fp := fingerprint(string(raw))
+		fp := outboundFingerprint(clean)
 		if seen[fp] {
 			continue
 		}
 		seen[fp] = true
-		out = append(out, Server{Name: name, Outbound: o})
+		out = append(out, Server{Name: name, Outbound: clean})
 		if len(out) >= MaxServers {
 			break
 		}
 	}
 	if len(out) == 0 {
-		return nil, fmt.Errorf("subscription JSON contains no supported outbounds")
+		return nil, fmt.Errorf("subscription JSON contains no supported proxy outbounds")
 	}
 	return out, nil
+}
+
+// skipJSONValue advances past one value without materializing it.
+func skipJSONValue(dec *json.Decoder) error {
+	depth := 0
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		if d, ok := tok.(json.Delim); ok {
+			switch d {
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+			}
+		}
+		if depth == 0 {
+			return nil
+		}
+	}
 }
 
 // ParseOutbound returns the sing-box outbound for one server without a tag;

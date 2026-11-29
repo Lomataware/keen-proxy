@@ -10,10 +10,11 @@ test('subscription commands post JSON to the guarded endpoints', async (t) => {
     return Response.json({ ok: true })
   })
   await api.subscriptionRefresh('feed')
-  await api.subscriptionApply('feed')
+  await api.subscriptionApply('feed', 'rev-1')
   assert.deepEqual(calls, [
-    { url: '/api/subscriptions/refresh', method: 'POST', contentType: 'application/json', body: { id: 'feed', force: false } },
-    // The override applies the staged revision; it must not re-download the feed.
-    { url: '/api/subscriptions/apply', method: 'POST', contentType: 'application/json', body: { id: 'feed' } },
+    // Refresh never bypasses the idle gate; only the revision-checked override does.
+    { url: '/api/subscriptions/refresh', method: 'POST', contentType: 'application/json', body: { id: 'feed' } },
+    // The override applies the displayed staged revision; it must not re-download the feed.
+    { url: '/api/subscriptions/apply', method: 'POST', contentType: 'application/json', body: { id: 'feed', revision: 'rev-1' } },
   ])
 })

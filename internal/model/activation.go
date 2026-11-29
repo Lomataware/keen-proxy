@@ -16,7 +16,7 @@ func (c *Config) ActiveChain(id string) []string {
 			continue
 		}
 		for _, cn := range c.Connections {
-			if cn.ID == member && !cn.Disabled {
+			if cn.ID == member && !cn.Disabled && !c.FeedDisabled(cn.Subscription) {
 				active = append(active, member)
 				break
 			}

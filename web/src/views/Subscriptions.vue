@@ -6,6 +6,7 @@ import {
   NRadioButton, NRadioGroup, NSwitch, NTag, useDialog, useMessage,
 } from 'naive-ui'
 import { api } from '../api'
+import { ApiError } from '../apiError'
 import { store } from '../store'
 import { protocolOf, serverOf } from '../conn'
 import { bytes, ago } from '../format'
@@ -22,7 +23,7 @@ const busy = ref<Record<string, boolean>>({})
 
 const showForm = ref(false)
 const isNew = ref(false)
-const form = ref({ id: '', name: '', url: '', mode: 'auto' as SubscriptionMode, auto_update: true, minutes: 10 })
+const form = ref({ id: '', name: '', url: '', mode: 'auto' as SubscriptionMode, selected: undefined as string | undefined, auto_update: true, minutes: 10 })
 const preview = ref<SubscriptionPreview | null>(null)
 const previewBusy = ref(false)
 const previewError = ref('')
@@ -40,17 +41,32 @@ function validURL(raw: string): boolean {
 }
 function openAdd() {
   isNew.value = true
-  form.value = { id: newId(), name: '', url: '', mode: 'auto', auto_update: true, minutes: 10 }
+  form.value = { id: newId(), name: '', url: '', mode: 'auto', selected: undefined, auto_update: true, minutes: 10 }
   preview.value = null
   previewError.value = ''
   showForm.value = true
 }
 function openEdit(s: Subscription) {
   isNew.value = false
-  form.value = { id: s.id, name: s.name, url: s.url, mode: s.mode, auto_update: s.auto_update, minutes: Math.max(1, Math.round((s.refresh_interval || 600) / 60)) }
+  form.value = { id: s.id, name: s.name, url: s.url, mode: s.mode, selected: s.selected, auto_update: s.auto_update, minutes: Math.max(1, Math.round((s.refresh_interval || 600) / 60)) }
   preview.value = null
   previewError.value = ''
   showForm.value = true
+}
+// The dialog reuses the card's mode transition: switching to manual picks an
+// enabled server, switching to auto clears the selection, so Apply is never
+// rejected for a mode change alone.
+function setFormMode(mode: SubscriptionMode) {
+  form.value.mode = mode
+  const s = subs.value.find((x) => x.id === form.value.id)
+  const list = s ? members(s) : []
+  if (mode === 'manual') {
+    if (!form.value.selected || !list.some((c) => c.id === form.value.selected && !c.disabled)) {
+      form.value.selected = list.find((c) => !c.disabled)?.id
+    }
+  } else {
+    form.value.selected = undefined
+  }
 }
 async function runPreview() {
   if (!validURL(form.value.url)) {
@@ -82,11 +98,12 @@ function saveForm() {
   if (!name) name = new URL(f.url).hostname
   const patch = {
     name, url: f.url.trim(), mode: f.mode,
+    selected: f.mode === 'manual' ? f.selected : undefined,
     auto_update: f.auto_update,
     refresh_interval: f.auto_update ? Math.round(f.minutes * 60) : undefined,
   }
   if (isNew.value) {
-    subs.value.push({ id: f.id, ...patch, selected: undefined })
+    subs.value.push({ id: f.id, ...patch })
   } else {
     const s = subs.value.find((x) => x.id === f.id)
     if (s) Object.assign(s, patch)
@@ -150,19 +167,38 @@ async function refresh(s: Subscription) {
   }
 }
 // Apply the staged revision without re-downloading: the provider may be
-// unreachable now, and a newer revision must not slip in unreviewed.
+// unreachable now, and a newer revision must not slip in unreviewed. The
+// revision binds the confirmation to exactly the list the panel displayed.
 async function applyNow(s: Subscription) {
+  const revision = info(s)?.pending_revision
+  if (!revision) {
+    message.error(t('subs.staleRevision'))
+    await store.refreshStatus().catch(() => {})
+    return
+  }
   busy.value[s.id] = true
   try {
-    await api.subscriptionApply(s.id)
+    await api.subscriptionApply(s.id, revision)
     await store.load()
     await store.refreshStatus().catch(() => {})
     message.success(t('subs.refreshed'))
   } catch (e) {
-    message.error((e as Error).message)
+    if (e instanceof ApiError && e.status === 409) {
+      message.error(t('subs.staleRevision'))
+      await store.refreshStatus().catch(() => {})
+    } else {
+      message.error((e as Error).message)
+    }
   } finally {
     busy.value[s.id] = false
   }
+}
+// A disabled manual selection blocks traffic until another server is chosen;
+// surface that instead of letting the operator wonder where the tunnel went.
+function manualBlocked(s: Subscription): boolean {
+  if (s.disabled || s.mode !== 'manual' || !s.selected) return false
+  const c = members(s).find((x) => x.id === s.selected)
+  return !c || !!c.disabled
 }
 function checkedText(iso?: string): string {
   if (!iso || iso.startsWith('0001')) return ''
@@ -228,6 +264,7 @@ function userinfoText(s: Subscription): string {
         <NRadioButton value="auto">{{ t('subs.auto') }}</NRadioButton>
         <NRadioButton value="manual">{{ t('subs.manual') }}</NRadioButton>
       </NRadioGroup>
+      <NTag v-if="manualBlocked(s)" size="small" type="warning">{{ t('subs.manualBlocked') }}</NTag>
       <NCheckbox :checked="s.auto_update" @update:checked="(v: boolean) => (s.auto_update = v)">{{ t('subs.autoUpdate') }}</NCheckbox>
       <span v-if="info(s) && checkedText(info(s)!.last_check)" class="muted">{{ t('subs.lastCheck', { time: checkedText(info(s)!.last_check) }) }}</span>
       <span v-if="info(s)?.next_check && clockText(info(s)!.next_check)" class="muted">{{ t('subs.nextCheck', { time: clockText(info(s)!.next_check) }) }}</span>
@@ -307,7 +344,7 @@ function userinfoText(s: Subscription): string {
       </div>
       <NFormItem :label="t('subs.mode')">
         <div>
-          <NRadioGroup v-model:value="form.mode">
+          <NRadioGroup :value="form.mode" @update:value="(v: SubscriptionMode) => setFormMode(v)">
             <NRadioButton value="auto">{{ t('subs.auto') }}</NRadioButton>
             <NRadioButton value="manual">{{ t('subs.manual') }}</NRadioButton>
           </NRadioGroup>

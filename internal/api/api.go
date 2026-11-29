@@ -13,6 +13,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"log/slog"
@@ -49,12 +50,12 @@ type Daemon interface {
 	RefreshDomains(context.Context, []string, bool) (daemon.DomainStatus, error)
 	Config() *model.Config
 	Apply(ctx context.Context, cfg *model.Config) error
-	// RefreshSubscription downloads one feed now; force applies a changed
-	// server list even while connections are active.
-	RefreshSubscription(ctx context.Context, id string, force bool) error
+	// RefreshSubscription downloads one feed now; a changed list waits for an
+	// idle window unless applied through the revision-checked override.
+	RefreshSubscription(ctx context.Context, id string) error
 	// ApplyPendingSubscription applies the staged server list immediately
-	// without re-downloading the feed.
-	ApplyPendingSubscription(ctx context.Context, id string) error
+	// without re-downloading the feed, only for the displayed revision.
+	ApplyPendingSubscription(ctx context.Context, id, revision string) error
 	Status(ctx context.Context) daemon.Status
 	Devices() []daemon.Device
 	Stats(withSeries bool) stats.Snapshot
@@ -322,6 +323,10 @@ func (s *Server) putConfig(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	ctx = daemon.WithActor(ctx, daemon.Actor{Who: "user", From: clientIP(r)})
 	if err := s.D.Apply(ctx, cfg); err != nil {
+		if errors.Is(err, daemon.ErrStaleConfig) {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
 		writeError(w, http.StatusUnprocessableEntity, err.Error())
 		return
 	}
@@ -438,7 +443,8 @@ func (s *Server) subscriptionPreview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out := make([]map[string]any, 0, len(servers))
-	for _, srv := range servers {
+	previewCfg := &model.Config{}
+	for i, srv := range servers {
 		o, err := srv.ParseOutbound()
 		if err != nil {
 			continue
@@ -447,10 +453,18 @@ func (s *Server) subscriptionPreview(w http.ResponseWriter, r *http.Request) {
 		if srv.Link == "" {
 			typ = model.ConnSingBox
 		}
+		cn := model.Connection{ID: fmt.Sprintf("preview-%d", i), Name: srv.Name, Type: typ, Link: srv.Link, Outbound: srv.Outbound}
+		previewCfg.Connections = append(previewCfg.Connections, cn)
 		out = append(out, map[string]any{
 			"name": srv.Name, "type": typ, "protocol": o["type"],
 			"server": o["server"], "port": o["server_port"],
 		})
+	}
+	// Preview and refresh share one validator: a feed the active build cannot
+	// activate (a lite core has no VMess constructor) is rejected here too.
+	if err := validateEngineProfiles(r.Context(), previewCfg); err != nil {
+		writeError(w, http.StatusUnprocessableEntity, err.Error())
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"servers": out, "userinfo": userinfo})
 }
@@ -461,8 +475,7 @@ func (s *Server) subscriptionRefresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		ID    string `json:"id"`
-		Force bool   `json:"force"`
+		ID string `json:"id"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 8<<10)).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request")
@@ -471,7 +484,7 @@ func (s *Server) subscriptionRefresh(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
 	defer cancel()
 	ctx = daemon.WithActor(ctx, daemon.Actor{Who: "user", From: clientIP(r)})
-	if err := s.D.RefreshSubscription(ctx, strings.TrimSpace(req.ID), req.Force); err != nil {
+	if err := s.D.RefreshSubscription(ctx, strings.TrimSpace(req.ID)); err != nil {
 		writeError(w, http.StatusUnprocessableEntity, err.Error())
 		return
 	}
@@ -479,20 +492,27 @@ func (s *Server) subscriptionRefresh(w http.ResponseWriter, r *http.Request) {
 }
 
 // subscriptionApply applies the staged feed revision without re-downloading it,
-// so the override works even when the provider has become unreachable.
+// so the override works even when the provider has become unreachable. The
+// revision must match the pending list the panel displayed; a stale revision
+// is a conflict, not a silent apply of a different list.
 func (s *Server) subscriptionApply(w http.ResponseWriter, r *http.Request) {
 	if !subscriptionGuard(w, r) {
 		return
 	}
 	var req struct {
-		ID string `json:"id"`
+		ID       string `json:"id"`
+		Revision string `json:"revision"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 8<<10)).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request")
 		return
 	}
 	ctx := daemon.WithActor(r.Context(), daemon.Actor{Who: "user", From: clientIP(r)})
-	if err := s.D.ApplyPendingSubscription(ctx, strings.TrimSpace(req.ID)); err != nil {
+	if err := s.D.ApplyPendingSubscription(ctx, strings.TrimSpace(req.ID), strings.TrimSpace(req.Revision)); err != nil {
+		if errors.Is(err, daemon.ErrStaleRevision) {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
 		writeError(w, http.StatusUnprocessableEntity, err.Error())
 		return
 	}

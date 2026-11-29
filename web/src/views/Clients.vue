@@ -13,7 +13,7 @@ import { NButton, NInput, NSwitch, NTooltip, useDialog } from 'naive-ui'
 import { useI18n } from 'vue-i18n'
 import { Users, Plus, Trash2, RefreshCw, ChevronDown, ChevronRight, Network as NetIcon, Search, UserPlus } from '@lucide/vue'
 import {
-  store, selectableConnections, targetLabel, isEditorOnlyClient, markConfiguredClient, markEditorOnlyClient,
+  store, selectableConnections, selectableSubscriptions, targetLabel, isEditorOnlyClient, markConfiguredClient, markEditorOnlyClient,
 } from '../store'
 import type { Client, Device, Mode, RouterInterface } from '../types'
 import { deviceDisplayName, deviceMatches } from '../deviceNames'
@@ -32,16 +32,22 @@ const { t } = useI18n()
 const cfg = computed(() => store.state.config!)
 const q = ref('')
 const closed = ref<Record<string, boolean>>({})
-const firstConnection = computed(() => selectableConnections()[0]?.value)
-const connectionIDs = computed(() => new Set(cfg.value.connections!.map(c => c.id)))
+// Full-mode tunnels include subscriptions: a subscription-only configuration
+// must not fall through to Direct when a device or network enables full mode.
+const tunnelChoices = computed(() => [...selectableConnections(), ...selectableSubscriptions()])
+const firstConnection = computed(() => tunnelChoices.value[0]?.value)
+const tunnelIDs = computed(() => new Set([
+  ...cfg.value.connections!.map(c => c.id),
+  ...(cfg.value.subscriptions ?? []).map(s => s.id),
+]))
 const manualLANEdits = reactive(new Set<string>())
 
 function knownTarget(target?: string): string | undefined {
-  return target && target !== 'block' && (target === 'direct' || connectionIDs.value.has(target)) ? target : undefined
+  return target && target !== 'block' && (target === 'direct' || tunnelIDs.value.has(target)) ? target : undefined
 }
 
 function connectionChoices(current?: string) {
-  const choices = selectableConnections(current)
+  const choices = [...selectableConnections(current), ...selectableSubscriptions(current)]
   if (current && !choices.some(choice => choice.value === current)) {
     choices.unshift({ value: current, label: targetLabel(current) })
   }

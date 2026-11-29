@@ -76,11 +76,17 @@ func TestSubscriptionApply(t *testing.T) {
 	if w := do(t, h, "POST", "/api/subscriptions/apply", `{"id":"feed"}`, "secret", lan); w.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("no pending update: %d %s", w.Code, w.Body.String())
 	}
-	d.pendingApply = "feed"
-	if w := do(t, h, "POST", "/api/subscriptions/apply", `{"id":"feed"}`, "secret", lan); w.Code != http.StatusOK {
+	d.pendingApply, d.pendingRevision = "feed", "rev-1"
+	if w := do(t, h, "POST", "/api/subscriptions/apply", `{"id":"feed","revision":"rev-1"}`, "secret", lan); w.Code != http.StatusOK {
 		t.Fatalf("apply: %d %s", w.Code, w.Body.String())
 	}
-	if w := do(t, h, "POST", "/api/subscriptions/apply", `{"id":"missing"}`, "secret", lan); w.Code != http.StatusUnprocessableEntity {
+	if w := do(t, h, "POST", "/api/subscriptions/apply", `{"id":"feed","revision":"rev-old"}`, "secret", lan); w.Code != http.StatusConflict {
+		t.Fatalf("stale revision: %d %s", w.Code, w.Body.String())
+	}
+	if w := do(t, h, "POST", "/api/subscriptions/apply", `{"id":"feed"}`, "secret", lan); w.Code != http.StatusConflict {
+		t.Fatalf("missing revision: %d %s", w.Code, w.Body.String())
+	}
+	if w := do(t, h, "POST", "/api/subscriptions/apply", `{"id":"missing","revision":"rev-1"}`, "secret", lan); w.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("unknown id: %d", w.Code)
 	}
 }

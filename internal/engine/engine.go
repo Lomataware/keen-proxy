@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	box "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/adapter"
@@ -18,12 +19,19 @@ import (
 // instance is left untouched.
 var ErrRestartDeferred = errors.New("engine restart deferred: live traffic appeared")
 
+// admissionDrainTimeout bounds how long a gated swap waits for flows accepted
+// before the pause to register with the tracker. Rejected flows never
+// register; the final idle check still runs after the timeout.
+const admissionDrainTimeout = 500 * time.Millisecond
+
 type restartGateKey struct{}
 
-// WithRestartGate attaches a gate that ApplyCtx consults immediately before
-// closing the old instance. Returning false aborts the restart with
-// ErrRestartDeferred, so a refresh never closes flows that started while the
-// new core was being built.
+// WithRestartGate attaches a gate that ApplyCtx consults before closing the
+// old instance. Returning false aborts the restart with ErrRestartDeferred,
+// so a refresh never closes flows that started while the new core was being
+// built. With a gate, the old core also stops admitting new flows and drains
+// in-flight admissions before the final check, closing the race between the
+// idle snapshot and the swap.
 func WithRestartGate(ctx context.Context, gate func() bool) context.Context {
 	return context.WithValue(ctx, restartGateKey{}, gate)
 }
@@ -31,6 +39,24 @@ func WithRestartGate(ctx context.Context, gate func() bool) context.Context {
 func restartGate(ctx context.Context) func() bool {
 	gate, _ := ctx.Value(restartGateKey{}).(func() bool)
 	return gate
+}
+
+// PostStartHook runs after a replacement instance starts but before it admits
+// traffic, so runtime selections can be seeded ahead of the first connection.
+// The engine mutex is held; switchGroup selects without re-locking it.
+type PostStartHook func(switchGroup func(group, tag string) bool)
+
+type postStartHookKey struct{}
+
+// WithPostStartHook attaches a hook invoked before the new instance admits
+// traffic. The caller must already hold the daemon lock the hook needs.
+func WithPostStartHook(ctx context.Context, hook PostStartHook) context.Context {
+	return context.WithValue(ctx, postStartHookKey{}, hook)
+}
+
+func postStartHook(ctx context.Context) PostStartHook {
+	hook, _ := ctx.Value(postStartHookKey{}).(PostStartHook)
+	return hook
 }
 
 // Engine owns the embedded sing-box instance and serializes lifecycle operations.
@@ -45,6 +71,8 @@ type Engine struct {
 	cancel  context.CancelFunc
 	box     *box.Box
 	current []byte
+	inbound *inboundState
+	barrier admissionBarrier
 }
 
 // Apply starts sing-box or restarts it when configuration changes. It reports
@@ -53,14 +81,20 @@ func (e *Engine) Apply(config []byte) (bool, error) {
 	return e.ApplyCtx(context.Background(), config)
 }
 
-// ApplyCtx is Apply with a caller context that may carry a restart gate.
+// ApplyCtx is Apply with a caller context that may carry a restart gate and a
+// post-start hook.
 func (e *Engine) ApplyCtx(callCtx context.Context, config []byte) (bool, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.box != nil && bytes.Equal(e.current, config) {
 		return false, nil
 	}
+	// A replacement instance starts with admission held until selections are
+	// seeded; the first instance starts normally.
+	state := &inboundState{held: e.box != nil}
 	ctx, cancel := context.WithCancel(Context(context.Background()))
+	ctx = context.WithValue(ctx, inboundStateKey{}, state)
+	ctx = context.WithValue(ctx, admissionBarrierKey{}, &e.barrier)
 	opts, err := decodeOptions(ctx, config)
 	if err != nil {
 		cancel()
@@ -78,15 +112,35 @@ func (e *Engine) ApplyCtx(callCtx context.Context, config []byte) (bool, error) 
 		return false, fmt.Errorf("create sing-box: %w", err)
 	}
 	if e.Tracker != nil {
-		instance.Router().AppendTracker(e.Tracker)
+		instance.Router().AppendTracker(&drainTracker{ConnectionTracker: e.Tracker, barrier: &e.barrier})
 	}
-	// Re-check the idle gate as late as possible: flows admitted while the
-	// new instance was being built must not be closed by this swap.
 	if e.box != nil {
-		if gate := restartGate(callCtx); gate != nil && !gate() {
+		gate := restartGate(callCtx)
+		if gate != nil && !gate() {
 			instance.Close()
 			cancel()
 			return false, ErrRestartDeferred
+		}
+		if gate != nil {
+			// Stop new admissions on the old core, let already-accepted flows
+			// register with the tracker, then re-check idleness. Established
+			// flows keep running through the pause; only new connections wait.
+			e.inbound.pause()
+			// Accepted connections run their handler in a fresh goroutine; give
+			// the scheduler a moment to start them before counting in-flight.
+			time.Sleep(2 * time.Millisecond)
+			e.barrier.drained(callCtx, admissionDrainTimeout)
+			if !gate() {
+				if err := e.inbound.resume(); err != nil {
+					e.closeLocked()
+					instance.Close()
+					cancel()
+					return false, fmt.Errorf("resume interception listeners: %w", err)
+				}
+				instance.Close()
+				cancel()
+				return false, ErrRestartDeferred
+			}
 		}
 	}
 	// Close the old instance first because both instances bind the same ports.
@@ -96,7 +150,16 @@ func (e *Engine) ApplyCtx(callCtx context.Context, config []byte) (bool, error) 
 		cancel()
 		return false, fmt.Errorf("start sing-box: %w", err)
 	}
-	e.ctx, e.cancel, e.box, e.current = ctx, cancel, instance, config
+	e.ctx, e.cancel, e.box, e.current, e.inbound = ctx, cancel, instance, config, state
+	if hook := postStartHook(callCtx); hook != nil {
+		hook(e.selectLocked)
+	}
+	if state.isHeld() {
+		if err := state.resume(); err != nil {
+			e.closeLocked()
+			return false, fmt.Errorf("start interception listeners: %w", err)
+		}
+	}
 	return true, nil
 }
 
@@ -114,7 +177,7 @@ func (e *Engine) closeLocked() error {
 	}
 	err := e.box.Close()
 	e.cancel()
-	e.box, e.current = nil, nil
+	e.box, e.current, e.inbound = nil, nil, nil
 	return err
 }
 
@@ -123,6 +186,10 @@ func (e *Engine) closeLocked() error {
 func (e *Engine) Outbound(tag string) (adapter.Outbound, context.Context, bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	return e.outboundLocked(tag)
+}
+
+func (e *Engine) outboundLocked(tag string) (adapter.Outbound, context.Context, bool) {
 	if e.box == nil {
 		return nil, nil, false
 	}
@@ -133,7 +200,14 @@ func (e *Engine) Outbound(tag string) (adapter.Outbound, context.Context, bool) 
 // Select switches group to outbound tag. Existing selector connections close
 // when interrupt_exist_connections is enabled in configuration.
 func (e *Engine) Select(group, tag string) bool {
-	o, _, ok := e.Outbound(group)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.selectLocked(group, tag)
+}
+
+// selectLocked switches a selector while the engine mutex is already held.
+func (e *Engine) selectLocked(group, tag string) bool {
+	o, _, ok := e.outboundLocked(group)
 	if !ok {
 		return false
 	}

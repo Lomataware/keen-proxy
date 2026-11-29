@@ -62,6 +62,11 @@ type Config struct {
 	Clients       []Client       `yaml:"clients" json:"clients"`
 
 	LocalPresets []LocalPreset `yaml:"local_presets,omitempty" json:"local_presets,omitempty"`
+
+	// Revision is runtime state, never persisted: the daemon stamps it on
+	// GET /api/config copies and checks it on PUT so a stale panel draft
+	// cannot roll back a background subscription rotation.
+	Revision uint64 `yaml:"-" json:"revision,omitempty"`
 }
 
 // maxMemoryLimitMiB is the largest MiB count whose byte size fits in int64.
@@ -608,8 +613,18 @@ func (c *Config) Validate() error {
 	if c.Failover.Interval < 1 || c.Failover.DownAfter < c.Failover.Interval || c.Failover.UpAfter < c.Failover.Interval {
 		add("failover: interval must be at least 1 s; down_after and up_after must be at least interval")
 	}
+	members := map[string]bool{}
+	for _, cn := range c.Connections {
+		if cn.Subscription != "" {
+			members[cn.ID] = true
+		}
+	}
 	target := func(where, t string, allowEmpty bool) {
 		if t == "" && allowEmpty {
+			return
+		}
+		if members[t] {
+			add("%s: subscription member %q is managed by its feed; target the subscription instead", where, t)
 			return
 		}
 		if t != TargetDirect && t != TargetBlock && !conns[t] && !c.subscriptionTarget(t) {

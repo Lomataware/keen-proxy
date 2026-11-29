@@ -220,6 +220,9 @@ async function logout() {
         <NAlert v-if="ready && store.state.statusError" class="status-warning" type="warning" role="status">
           {{ t('shell.statusRefreshFailed') }} {{ store.state.statusError }}
         </NAlert>
+        <NAlert v-if="ready && store.state.status?.save_pending" class="status-warning" type="warning" role="status">
+          {{ t('settings.savePending') }}
+        </NAlert>
         <NSpin :show="!ready">
           <router-view v-if="ready" />
           <div v-else class="empty-state">{{ t('ui.unknown') }}</div>

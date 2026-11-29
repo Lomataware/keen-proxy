@@ -330,6 +330,66 @@ test('a stale device response cannot overwrite a newer snapshot', async (t) => {
   assert.deepEqual(store.state.devices, latest)
 })
 
+test('a stale draft save is a conflict that keeps the edits for review', async (t) => {
+  const raw = config()
+  raw.revision = 5
+  raw.lan.interface = 'br-edited'
+  store.setDraft(raw)
+  const draft = store.state.config!
+  store.state.saved = JSON.stringify({ ...config(), revision: 5 })
+  t.mock.method(globalThis, 'fetch', async () => Response.json(
+    { error: 'configuration revision is stale: reload the panel and reapply your edits' },
+    { status: 409 },
+  ))
+  await assert.rejects(store.apply())
+  // The raw server text is replaced by a localized explanation.
+  assert.notEqual(store.state.error, '')
+  assert.doesNotMatch(store.state.error, /reload the panel/)
+  assert.strictEqual(store.state.config, draft)
+  assert.equal(store.state.config!.lan.interface, 'br-edited')
+  assert.equal(store.state.config!.revision, 5)
+  assert.equal(store.state.applying, false)
+})
+
+test('a successful Apply rebases newer edits onto the canonical revision', async (t) => {
+  const raw = config()
+  raw.revision = 5
+  store.setDraft(raw)
+  const draft = store.state.config!
+  store.state.saved = JSON.stringify(raw)
+  const reply = Promise.withResolvers<Response>()
+  t.mock.method(globalThis, 'fetch', () => reply.promise)
+  t.mock.method(api, 'status', async () => status('2026-11-29T10:00:00Z'))
+  t.mock.method(api, 'devices', async () => [])
+  const apply = store.apply()
+  draft.lan.interface = 'br-newer'
+  const canonical = config()
+  canonical.revision = 6
+  reply.resolve(Response.json(canonical))
+  await apply
+  assert.strictEqual(store.state.config, draft)
+  assert.equal(draft.lan.interface, 'br-newer')
+  assert.equal(draft.revision, 6)
+})
+
+test('polling advances the saved baseline without rebasing a dirty draft', async (t) => {
+  const draft = config()
+  draft.revision = 5
+  draft.lan.interface = 'br-edited'
+  store.setDraft(draft)
+  store.state.saved = JSON.stringify({ ...config(), revision: 5 })
+  const rotated = config()
+  rotated.revision = 9
+  t.mock.method(api, 'config', async () => rotated)
+  t.mock.method(api, 'status', async () => status('2026-11-29T10:00:00Z'))
+  t.mock.method(api, 'devices', async () => [])
+  await store.load()
+  assert.equal(store.state.config!.revision, 5)
+  assert.equal(store.state.config!.lan.interface, 'br-edited')
+  assert.equal((JSON.parse(store.state.saved) as Config).revision, 9)
+  assert.equal(store.dirty.value, true)
+})
+
 test('a successful Apply turns only the sent editor-only client into a configured row', async (t) => {
   const sentClient: Client = { name: '', mac: 'aa:bb:cc:dd:ee:01', mode: 'full' }
   const laterClient: Client = { name: '', mac: 'aa:bb:cc:dd:ee:02', mode: 'split' }

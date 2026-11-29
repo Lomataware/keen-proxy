@@ -22,7 +22,9 @@ watch(
 const list = computed(() => store.state.config?.connections ?? [])
 const options = computed(() => [
   ...list.value
-    .filter((c) => canFallback(list.value, props.connection.id, c.id) && (!c.disabled || c.id === target.value))
+    // Subscription members are managed by their feed and rejected as fallback
+    // targets by the backend; do not offer choices that cannot be saved.
+    .filter((c) => !c.subscription && canFallback(list.value, props.connection.id, c.id) && (!c.disabled || c.id === target.value))
     .map((c) => ({ value: c.id, label: c.disabled ? t('groups.disabledChoice', { name: c.name || c.id }) : (c.name || c.id) })),
   { value: 'direct', label: t('dialog.directFallback') },
 ])

@@ -28,9 +28,10 @@ type fakeDaemon struct {
 	applied      *model.Config
 	applyCalls   int
 	failErr      error
-	journals     journal.Set
-	limits       []int
-	pendingApply string
+	journals        journal.Set
+	limits          []int
+	pendingApply    string
+	pendingRevision string
 }
 
 func (f *fakeDaemon) Journal(k journal.Kind) *journal.Journal { return f.journals[k] }
@@ -50,18 +51,21 @@ func (f *fakeDaemon) Apply(_ context.Context, c *model.Config) error {
 	return nil
 }
 func (f *fakeDaemon) Status(context.Context) daemon.Status { return daemon.Status{Mode: "redirect"} }
-func (f *fakeDaemon) RefreshSubscription(_ context.Context, id string, _ bool) error {
+func (f *fakeDaemon) RefreshSubscription(_ context.Context, id string) error {
 	if f.cfg.SubscriptionByID(id) == nil {
 		return errors.New("unknown subscription")
 	}
 	return nil
 }
-func (f *fakeDaemon) ApplyPendingSubscription(_ context.Context, id string) error {
+func (f *fakeDaemon) ApplyPendingSubscription(_ context.Context, id, revision string) error {
 	if f.cfg.SubscriptionByID(id) == nil {
 		return errors.New("unknown subscription")
 	}
 	if id != f.pendingApply {
 		return errors.New("no pending update")
+	}
+	if revision != f.pendingRevision {
+		return daemon.ErrStaleRevision
 	}
 	return nil
 }

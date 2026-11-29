@@ -303,7 +303,7 @@ func failover(c *model.Config) ([]FailoverChain, map[string]string) {
 	var chains []FailoverChain
 	tags := map[string]string{}
 	for _, cn := range c.Connections {
-		if cn.Fallback == "" && !cn.Disabled {
+		if cn.Fallback == "" && !cn.Disabled && !c.FeedDisabled(cn.Subscription) {
 			continue
 		}
 		fc := FailoverChain{ID: cn.ID, Tag: FailoverTagPrefix + cn.ID, Chain: c.ActiveChain(cn.ID)}
@@ -350,6 +350,11 @@ func subscriptions(c *model.Config) ([]SubscriptionChain, map[string]string) {
 		sc := SubscriptionChain{ID: s.ID, Tag: SubscriptionTagPrefix + s.ID, Mode: s.Mode, Selected: s.Selected}
 		if !s.Disabled {
 			sc.Members = c.ActiveSubscriptionMembers(s.ID)
+			if s.Mode == model.SubscriptionManual && !slices.Contains(sc.Members, s.Selected) {
+				// A disabled manual selection blocks until the operator picks
+				// another server; it must not silently route via another exit.
+				sc.Members = []string{model.TargetBlock}
+			}
 		}
 		if len(sc.Members) == 0 {
 			sc.Members = []string{model.TargetBlock}
@@ -391,7 +396,7 @@ func singBox(c *model.Config, ruleSetDir string, networks []policy, conns connOu
 	// Raw dependencies keep their configured tag without starting its disabled transport.
 	for i := range c.Connections {
 		cn := &c.Connections[i]
-		if cn.Disabled {
+		if cn.Disabled || c.FeedDisabled(cn.Subscription) {
 			conns.outbounds = append(conns.outbounds, obj{
 				"type": "selector", "tag": cn.ID, "outbounds": []string{tags[cn.ID]},
 			})
@@ -628,10 +633,16 @@ func clientClass(p policy) string {
 	}
 }
 
-// clientClasses lists stable class names even when no clients currently occupy them.
+// clientClasses lists stable class names even when no clients currently occupy
+// them. Subscription members are skipped: policy cannot target a member ID,
+// so a per-member class would only accumulate unused rule-set files across
+// credential rotations.
 func clientClasses(c *model.Config) []string {
 	classes := []string{classOff}
 	for _, cn := range c.Connections {
+		if cn.Subscription != "" {
+			continue
+		}
 		classes = append(classes, classFull+cn.ID)
 	}
 	for _, s := range c.Subscriptions {

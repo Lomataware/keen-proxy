@@ -398,10 +398,10 @@ func TestApplyPendingSubscription(t *testing.T) {
 	cfg.Defaults()
 	d.cfg = cfg
 	ctx := context.Background()
-	if err := d.ApplyPendingSubscription(ctx, "missing"); err == nil {
+	if err := d.ApplyPendingSubscription(ctx, "missing", "rev"); err == nil {
 		t.Error("unknown subscription accepted")
 	}
-	if err := d.ApplyPendingSubscription(ctx, "feed"); err == nil {
+	if err := d.ApplyPendingSubscription(ctx, "feed", "rev"); err == nil {
 		t.Error("apply without a staged update accepted")
 	}
 	// Stage a candidate that validation rejects: the override must return the
@@ -412,8 +412,15 @@ func TestApplyPendingSubscription(t *testing.T) {
 		servers: []subscription.Server{{Name: "st", Outbound: map[string]any{"type": "shadowtls", "server": "st.example", "server_port": 443, "version": 3, "password": "pw"}}},
 		since:   time.Now(),
 		reason:  "manual",
+		revision: "rev-invalid",
 	}
-	if err := d.ApplyPendingSubscription(ctx, "feed"); err == nil {
+	if err := d.ApplyPendingSubscription(ctx, "feed", "rev-other"); !errors.Is(err, ErrStaleRevision) {
+		t.Fatalf("stale revision must be a conflict, got %v", err)
+	}
+	if st.pending == nil {
+		t.Fatal("stale revision must not discard the staged list")
+	}
+	if err := d.ApplyPendingSubscription(ctx, "feed", "rev-invalid"); err == nil {
 		t.Fatal("invalid staged candidate must fail")
 	}
 	if st.pending != nil {
@@ -428,19 +435,19 @@ func TestApplyPendingSubscription(t *testing.T) {
 	if d.cfg != cfg {
 		t.Error("failed apply replaced the live config")
 	}
-	// A transient failure instead keeps the staged list and consumes the force
-	// flag so later automatic retries wait for an idle window again.
-	st.pending = &pendingSubscriptionUpdate{servers: parseServers(t, linkA, linkB), since: time.Now(), reason: "manual", force: true}
+	// A transient failure keeps the staged list and backs off activation
+	// without starving later downloads of the same feed.
+	st.pending = &pendingSubscriptionUpdate{servers: parseServers(t, linkA, linkB), since: time.Now(), reason: "manual", revision: "rev-2"}
 	d.closed = true
-	if err := d.applyPendingLocked(ctx, "feed"); err == nil {
+	if err := d.applyPendingLocked(ctx, "feed", true); err == nil {
 		t.Fatal("stopping daemon must fail the apply")
 	}
 	d.closed = false
 	if st.pending == nil {
 		t.Fatal("transient failure dropped the staged list")
 	}
-	if st.pending.force {
-		t.Error("force survived the failed attempt into automatic retries")
+	if !time.Now().Before(st.nextApplyRetry) {
+		t.Error("transient failure must back off the next apply attempt")
 	}
 	if d.cfg != cfg {
 		t.Error("failed apply replaced the live config")
@@ -556,8 +563,8 @@ func TestIdleGateProtectsFlowsOnDownMembers(t *testing.T) {
 	flow := d.stats.RoutedConnection(context.Background(), inbound, meta, nil, tagOutbound{tag: members[0]})
 	st := d.subStateLocked("feed")
 	rotated := "vless://99999999-8888-7777-6666-555555555555@a.example:443?security=tls#A2"
-	st.pending = &pendingSubscriptionUpdate{servers: parseServers(t, rotated, linkB), since: time.Now(), reason: "periodic"}
-	d.applyPendingLocked(context.Background(), "feed")
+	st.pending = &pendingSubscriptionUpdate{servers: parseServers(t, rotated, linkB), since: time.Now(), reason: "periodic", revision: "rev"}
+	d.applyPendingLocked(context.Background(), "feed", false)
 	if st.pending == nil {
 		t.Fatal("live flow through a probe-down member must block the apply")
 	}
@@ -574,7 +581,9 @@ func TestIdleGateProtectsFlowsOnDownMembers(t *testing.T) {
 func TestIdleGateRecomputesExclusion(t *testing.T) {
 	d := New(Options{RuleSetDir: t.TempDir()})
 	// feed-a is probe-down and idle at snapshot time, so it is excluded.
-	gate := d.subscriptionIdleGate(map[string]bool{"feed-a": true})
+	// Exclusion and count share one tracker lock, and the gate re-derives the
+	// exclusion on every call, including the engine's final pre-swap check.
+	gate := func() bool { return d.stats.IdleCountExcluding([]string{"feed-a"}) == 0 }
 	if !gate() {
 		t.Fatal("idle excluded member must pass the gate")
 	}

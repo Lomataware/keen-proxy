@@ -79,6 +79,8 @@ export interface SubscriptionInfo {
   pending: boolean
   pending_since?: string
   pending_reason?: string
+  // Opaque identity of the staged list; Apply now must carry it back.
+  pending_revision?: string
   next_check?: string
 }
 
@@ -159,6 +161,9 @@ export interface Config {
   clients: Client[] | null
   // Omitted or null uses the startup Go limit, or the daemon's 768 MiB default.
   system?: { memory_limit_mib?: number | null } | null
+  // Runtime revision stamped by GET; PUT carries the draft's base revision so
+  // a stale save cannot roll back a background subscription rotation.
+  revision?: number
 }
 
 // Authentication and trusted-network policy for the requesting address.
@@ -224,6 +229,9 @@ export interface Status {
   health?: Record<string, { ok: boolean; checked: string; since: string; latency_ms: number; error?: string }> | null
   // Feed state and runtime selection per subscription ID.
   subscriptions?: Record<string, SubscriptionInfo> | null
+  // A live configuration whose YAML write failed is being retried; a restart
+  // before it succeeds would restore older state.
+  save_pending?: boolean
 }
 
 // Discovered LAN device and its resolved client/routing identity.

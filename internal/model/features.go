@@ -98,6 +98,9 @@ func (c *Config) validateFeatures(add func(string, ...any)) {
 		for _, cn := range c.Connections {
 			if cn.ID == d.Connection {
 				found = true
+				if cn.Subscription != "" {
+					add("dns.connection: subscription member %q is managed by its feed; target the subscription instead", d.Connection)
+				}
 			}
 		}
 		if !found {

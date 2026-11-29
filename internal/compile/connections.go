@@ -36,7 +36,7 @@ func connections(c *model.Config) (connOut, error) {
 		}
 	}
 	for _, cn := range c.Connections {
-		if cn.Disabled {
+		if cn.Disabled || c.FeedDisabled(cn.Subscription) {
 			continue
 		}
 		current = cn.ID

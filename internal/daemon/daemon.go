@@ -95,6 +95,15 @@ type Daemon struct {
 	runCtx       context.Context
 	closed       bool
 	cfg          *model.Config
+	// cfgRev identifies the applied configuration so a stale panel draft
+	// cannot roll back a background subscription rotation.
+	cfgRev uint64
+	// unsaved keeps an applied configuration whose YAML write failed, for
+	// persistence retries without another engine restart.
+	unsaved *model.Config
+	// retiredTags lists removed connection IDs whose tracker history and
+	// rule-set files are dropped once their last flow closes.
+	retiredTags map[string]bool
 	eng          engine.Engine
 	dns          *dnsfront.Server
 	route        netfilter.TProxyRoute
@@ -330,6 +339,11 @@ func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context,
 	return nil, nil
 }
 
+// ErrStaleConfig reports a PUT whose base revision no longer matches the
+// applied configuration, so a draft saved over a background rotation is
+// rejected instead of restoring old server credentials.
+var ErrStaleConfig = errors.New("configuration revision is stale")
+
 // Apply validates, applies, and persists configuration. Recovery from blocked
 // startup commits only after saving; an already-active daemon can report an
 // applied-but-unsaved change.
@@ -348,6 +362,10 @@ func (d *Daemon) Apply(ctx context.Context, cfg *model.Config) error {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if cfg.Revision != 0 && d.cfg != nil && cfg.Revision != d.cfgRev {
+		d.audit(by, "Configuration rejected", "config", "error", "stale configuration revision"+from)
+		return fmt.Errorf("%w: reload the panel and reapply your edits", ErrStaleConfig)
+	}
 	return d.applyConfigLocked(ctx, cfg, true)
 }
 
@@ -482,10 +500,16 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 		close(activation)
 	} else if save {
 		if err := d.persistConfig(cfg, false); err != nil {
+			d.unsaved = cfg
 			d.audit(by, "Configuration applied but not saved", "config", "warn", err.Error()+from)
 			return fmt.Errorf("configuration applied but not saved: %w", err)
 		}
+		d.unsaved = nil
 	}
+	d.cfgRev++
+	cfg.Revision = d.cfgRev
+	d.syncSubGenerationsLocked(prev, cfg)
+	d.trackRemovedConnectionsLocked(prev, cfg)
 	action := "Apply configuration"
 	if save {
 		d.log.Info("configuration applied and saved")
@@ -703,6 +727,12 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, to
 		d.dependenciesPending = true
 		return err
 	}
+	// Seed runtime selections before the replacement core admits traffic, so
+	// a restart never routes the first connections through the compiled
+	// default instead of the operator's chosen exit. d.mu is already held.
+	ctx = engine.WithPostStartHook(ctx, func(switchGroup func(string, string) bool) {
+		d.reselectWith(switchGroup)
+	})
 	if restarted, err := d.eng.ApplyCtx(ctx, out.SingBox); err != nil {
 		d.dependenciesPending = true
 		return err
@@ -1104,6 +1134,7 @@ func (d *Daemon) publishCompiledLocked(out compile.Output) error {
 	d.chains = out.Failover
 	d.subChains = out.Subscriptions
 	d.pruneSubsLocked()
+	d.pruneClientClassFiles(out.RuleSets)
 	return nil
 }
 
@@ -1162,14 +1193,17 @@ func (d *Daemon) NoTokenFrom() []netip.Prefix {
 	return nil
 }
 
-// Config returns a deep copy of the current configuration.
+// Config returns a deep copy of the current configuration, stamped with the
+// revision a PUT must carry to prove the draft was created from this state.
 func (d *Daemon) Config() *model.Config {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.cfg == nil {
 		return nil
 	}
-	return d.cfg.Clone()
+	clone := d.cfg.Clone()
+	clone.Revision = d.cfgRev
+	return clone
 }
 
 // Status summarizes daemon, engine, interception, and connection health for the API.
@@ -1194,6 +1228,9 @@ type Status struct {
 	Health map[string]ConnHealth `json:"health"`
 	// Subscriptions maps subscription IDs to feed state and runtime selection.
 	Subscriptions map[string]SubscriptionInfo `json:"subscriptions,omitempty"`
+	// SavePending marks a live configuration whose YAML write failed and is
+	// being retried; a restart before it succeeds would restore older state.
+	SavePending bool `json:"save_pending,omitempty"`
 }
 
 // Status snapshots runtime health under d.mu and checks active firewall entry jumps.
@@ -1223,6 +1260,7 @@ func (d *Daemon) Status(ctx context.Context) Status {
 		st.DNS = d.dns.Addr()
 	}
 	st.Firewall = d.planOn && !d.planPending && !d.planDetachPending && !d.dependenciesPending && d.opt.Firewall.Healthy(ctx, d.plan)
+	st.SavePending = d.unsaved != nil
 	st.GeoIP = d.geoInfoLocked()
 	st.ConnCountries = d.geo.conns
 	st.Failover, st.Health = d.failoverInfoLocked()

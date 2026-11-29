@@ -3,10 +3,15 @@ package daemon
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/compile"
@@ -20,6 +25,11 @@ import (
 // it is discarded with backoff instead.
 var errInvalidRevision = errors.New("invalid subscription revision")
 
+// ErrStaleRevision reports an Apply-now request whose revision no longer
+// matches the staged update, so a second client cannot authorize interrupting
+// traffic for a list the operator never saw.
+var ErrStaleRevision = errors.New("subscription revision is stale")
+
 // subState tracks fetch outcomes and a staged update for one subscription.
 type subState struct {
 	lastCheck   time.Time
@@ -31,6 +41,14 @@ type subState struct {
 	failures    int
 	nextRetry   time.Time
 	healthFetch time.Time
+	// generation identifies the feed source (URL and enabled state). It is
+	// bumped whenever either changes so downloads and staged lists from an
+	// old source can never apply under a new one.
+	generation uint64
+	// applyFailures backs off transient activation failures without starving
+	// later downloads: a stuck revision must not stop the feed refreshing.
+	applyFailures int
+	nextApplyRetry time.Time
 }
 
 // pendingSubscriptionUpdate is a fetched server list waiting for an idle
@@ -38,10 +56,11 @@ type subState struct {
 // servers, not a full config: applying rebases them onto the current config so
 // user edits made while waiting are never overwritten.
 type pendingSubscriptionUpdate struct {
-	servers []subscription.Server
-	since   time.Time
-	reason  string // periodic, health, manual, initial
-	force   bool
+	servers    []subscription.Server
+	since      time.Time
+	reason     string // periodic, health, manual, initial
+	revision   string // opaque content identity shown to the operator
+	generation uint64 // source generation the list was fetched under
 }
 
 // subscriptionTickInterval bounds how often due checks and idle retries run.
@@ -83,6 +102,8 @@ func (d *Daemon) subscriptionTick(ctx context.Context) {
 		d.mu.Unlock()
 		return
 	}
+	d.retryPersistLocked()
+	d.retireRemovedLocked()
 	now := time.Now()
 	var due []string
 	for _, s := range d.cfg.Subscriptions {
@@ -90,10 +111,11 @@ func (d *Daemon) subscriptionTick(ctx context.Context) {
 			continue
 		}
 		st := d.subStateLocked(s.ID)
-		if st.pending != nil {
-			d.applyPendingLocked(ctx, s.ID)
-			continue
+		if st.pending != nil && !now.Before(st.nextApplyRetry) {
+			d.applyPendingLocked(ctx, s.ID, false)
 		}
+		// Downloads stay eligible while a revision is stuck in apply backoff:
+		// the provider may publish a list the current config accepts.
 		if st.fetching || now.Before(st.nextRetry) {
 			continue
 		}
@@ -102,7 +124,7 @@ func (d *Daemon) subscriptionTick(ctx context.Context) {
 			due = append(due, s.ID)
 		case s.AutoUpdate && (st.lastCheck.IsZero() || now.Sub(st.lastCheck) >= time.Duration(s.RefreshInterval)*time.Second):
 			due = append(due, s.ID)
-		case d.subscriptionInUseLocked(s.ID) && d.subscriptionDownLocked(s.ID, now) && now.Sub(st.healthFetch) >= healthFetchCooldown:
+		case s.AutoUpdate && d.subscriptionInUseLocked(s.ID) && d.subscriptionDownLocked(s.ID, now) && now.Sub(st.healthFetch) >= healthFetchCooldown:
 			st.healthFetch = now
 			due = append(due, s.ID)
 		}
@@ -113,7 +135,7 @@ func (d *Daemon) subscriptionTick(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		d.refreshSubscription(ctx, id, "periodic", false)
+		d.refreshSubscription(ctx, id, "periodic")
 	}
 }
 
@@ -164,15 +186,17 @@ func (d *Daemon) subscriptionDownLocked(id string, now time.Time) bool {
 	return true
 }
 
-// RefreshSubscription fetches one feed now. force applies a changed list even
-// while connections are active; otherwise the update waits for an idle window.
-func (d *Daemon) RefreshSubscription(ctx context.Context, id string, force bool) error {
-	return d.refreshSubscription(ctx, id, "manual", force)
+// RefreshSubscription fetches one feed now. A changed list waits for an idle
+// window; only the revision-checked ApplyPendingSubscription may interrupt
+// live traffic.
+func (d *Daemon) RefreshSubscription(ctx context.Context, id string) error {
+	return d.refreshSubscription(ctx, id, "manual")
 }
 
 // refreshSubscription fetches and stages one feed. The fetch runs without the
-// daemon lock; staging re-checks that the subscription still exists unchanged.
-func (d *Daemon) refreshSubscription(ctx context.Context, id, reason string, force bool) error {
+// daemon lock; staging re-checks that the subscription still exists with the
+// same source and enabled state.
+func (d *Daemon) refreshSubscription(ctx context.Context, id, reason string) error {
 	d.mu.Lock()
 	if d.cfg == nil || d.closed {
 		d.mu.Unlock()
@@ -183,6 +207,10 @@ func (d *Daemon) refreshSubscription(ctx context.Context, id, reason string, for
 		d.mu.Unlock()
 		return fmt.Errorf("unknown subscription %q", id)
 	}
+	if sub.Disabled {
+		d.mu.Unlock()
+		return fmt.Errorf("subscription %q is disabled", id)
+	}
 	st := d.subStateLocked(id)
 	if st.fetching {
 		d.mu.Unlock()
@@ -190,6 +218,7 @@ func (d *Daemon) refreshSubscription(ctx context.Context, id, reason string, for
 	}
 	st.fetching = true
 	url := sub.URL
+	gen := st.generation
 	d.mu.Unlock()
 
 	body, userinfo, err := subscription.Fetch(ctx, url)
@@ -201,8 +230,9 @@ func (d *Daemon) refreshSubscription(ctx context.Context, id, reason string, for
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	st.fetching = false
-	if d.cfg == nil || d.cfg.SubscriptionByID(id) == nil || d.cfg.SubscriptionByID(id).URL != url {
-		return nil // removed or reconfigured while downloading
+	sub = d.cfg.SubscriptionByID(id)
+	if sub == nil || sub.URL != url || sub.Disabled || st.generation != gen {
+		return nil // removed, reconfigured or disabled while downloading
 	}
 	st.lastCheck = time.Now()
 	if err != nil {
@@ -217,14 +247,36 @@ func (d *Daemon) refreshSubscription(ctx context.Context, id, reason string, for
 	st.nextRetry = time.Time{}
 	st.userinfo = userinfo
 	if _, changed := stageRefreshedConfig(d.cfg, id, servers); !changed {
+		// The feed confirms the live list: a superseded staged revision was
+		// withdrawn by the provider and must not apply on a later idle tick.
+		st.pending = nil
 		return nil
 	}
 	if reason == "periodic" && len(d.cfg.SubscriptionMembers(id)) == 0 {
 		reason = "initial"
 	}
-	st.pending = &pendingSubscriptionUpdate{servers: servers, since: time.Now(), reason: reason, force: force}
-	d.applyPendingLocked(ctx, id)
-	return nil
+	revision := pendingRevision(servers)
+	if st.pending != nil && st.pending.revision == revision && st.pending.generation == gen {
+		// Identical content re-fetched while waiting: keep the staged revision
+		// the panel already shows instead of resetting its identity.
+		return d.applyPendingLocked(ctx, id, false)
+	}
+	st.pending = &pendingSubscriptionUpdate{servers: servers, since: time.Now(), reason: reason, revision: revision, generation: gen}
+	st.applyFailures = 0
+	st.nextApplyRetry = time.Time{}
+	return d.applyPendingLocked(ctx, id, false)
+}
+
+// pendingRevision is an opaque content identity for one fetched list, stable
+// across re-fetches of identical servers so the panel can bind Apply-now to
+// exactly the revision it displayed.
+func pendingRevision(servers []subscription.Server) string {
+	h := sha256.New()
+	for _, s := range servers {
+		h.Write([]byte(s.Fingerprint()))
+		h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil)[:16])
 }
 
 // fetchBackoff spaces repeated download failures from 30 s up to 10 min.
@@ -236,16 +288,35 @@ func fetchBackoff(failures int) time.Duration {
 	return min(d, 10*time.Minute)
 }
 
+// applyBackoff spaces repeated transient activation failures from 30 s up to
+// 5 min. Unlike fetch backoff it never blocks downloads of the same feed.
+func applyBackoff(failures int) time.Duration {
+	d := 30 * time.Second
+	for i := 1; i < failures && d < 5*time.Minute; i++ {
+		d *= 2
+	}
+	return min(d, 5*time.Minute)
+}
+
 // applyPendingLocked applies a staged update once no live connection would be
-// dropped. Metadata-only updates compile to identical engine input and apply
-// immediately. When every member is down, only members without live flows are
-// excluded: a failed probe does not prove an established call is dead.
-func (d *Daemon) applyPendingLocked(ctx context.Context, id string) error {
+// dropped, or immediately when force carries the operator's revision-checked
+// confirmation. Metadata-only updates compile to identical engine input and
+// apply immediately. When every member is down, only members without live
+// flows are excluded: a failed probe does not prove an established call is
+// dead.
+func (d *Daemon) applyPendingLocked(ctx context.Context, id string, force bool) error {
 	st := d.subs[id]
 	if st == nil || st.pending == nil {
 		return nil
 	}
 	p := st.pending
+	sub := d.cfg.SubscriptionByID(id)
+	if sub == nil || sub.Disabled || p.generation != st.generation {
+		// The source changed under the staged list; drop it instead of
+		// applying credentials from an old URL or a disabled feed.
+		st.pending = nil
+		return nil
+	}
 	// Rebase onto the current config so concurrent user edits survive.
 	next, changed := stageRefreshedConfig(d.cfg, id, p.servers)
 	if !changed {
@@ -253,24 +324,18 @@ func (d *Daemon) applyPendingLocked(ctx context.Context, id string) error {
 		return nil
 	}
 	var gate func() bool
-	if !p.force && d.engineInputChangedLocked(next) {
-		now := time.Now()
-		var exclude map[string]bool
-		if d.subscriptionDownLocked(id, now) {
-			exclude = map[string]bool{}
-			for _, m := range d.cfg.ActiveSubscriptionMembers(id) {
-				if !d.stats.HasActive(m) {
-					exclude[m] = true
-				}
-			}
+	if !force && d.engineInputChangedLocked(next) {
+		var downMembers []string
+		if d.subscriptionDownLocked(id, time.Now()) {
+			downMembers = d.cfg.ActiveSubscriptionMembers(id)
 		}
-		if d.stats.ActiveCount(exclude) > 0 {
+		// Exclusion and count share one tracker lock, and the engine pauses
+		// admission and drains in-flight flows before the final check, so a
+		// connection arriving during the swap cannot be torn down by it.
+		if d.stats.IdleCountExcluding(downMembers) > 0 {
 			return nil
 		}
-		// The count is a snapshot, not an admission barrier: flows can start
-		// while the new core is built, so the engine re-checks right before
-		// closing the old one and defers the swap if traffic appeared.
-		gate = d.subscriptionIdleGate(exclude)
+		gate = func() bool { return d.stats.IdleCountExcluding(downMembers) == 0 }
 	}
 	st.pending = nil
 	if err := d.applySubscriptionConfigLocked(ctx, next, id, p.reason, gate); err != nil {
@@ -289,39 +354,26 @@ func (d *Daemon) applyPendingLocked(ctx context.Context, id string) error {
 			d.audit("subscription", "Subscription update rejected", id, "error", err.Error())
 			return err
 		}
-		// A failed forced attempt must not carry permission to interrupt
-		// live traffic into later automatic retries.
-		p.force = false
-		st.pending = p // retry on the next tick
+		// A transient environment failure backs off activation but keeps
+		// downloads eligible, and never carries permission to interrupt live
+		// traffic into later automatic retries.
+		st.applyFailures++
+		st.nextApplyRetry = time.Now().Add(applyBackoff(st.applyFailures))
+		st.pending = p
 		return err
 	}
+	st.applyFailures = 0
+	st.nextApplyRetry = time.Time{}
 	return nil
 }
 
-// subscriptionIdleGate builds the pre-swap idleness check. Excluded members
-// are re-checked inside the gate: a member idle at snapshot time may admit a
-// flow while the new instance is being built, and that flow must block the
-// swap too.
-func (d *Daemon) subscriptionIdleGate(exclude map[string]bool) func() bool {
-	return func() bool {
-		if len(exclude) == 0 {
-			return d.stats.ActiveCount(nil) == 0
-		}
-		ex := make(map[string]bool, len(exclude))
-		for m := range exclude {
-			if !d.stats.HasActive(m) {
-				ex[m] = true
-			}
-		}
-		return d.stats.ActiveCount(ex) == 0
-	}
-}
-
 // ApplyPendingSubscription applies the staged server list now, bypassing the
-// idle gate for this one attempt. It never re-downloads the feed, so the
-// operator applies exactly the revision the panel showed, even if the provider
-// has since become unreachable or published another revision.
-func (d *Daemon) ApplyPendingSubscription(ctx context.Context, id string) error {
+// idle gate for this one attempt. The revision must match the staged update
+// the panel displayed; a stale revision is rejected so a concurrent refresh
+// cannot slip a different list under the operator's confirmation. It never
+// re-downloads the feed, so the override works even when the provider has
+// become unreachable.
+func (d *Daemon) ApplyPendingSubscription(ctx context.Context, id, revision string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.cfg == nil || d.closed {
@@ -334,8 +386,10 @@ func (d *Daemon) ApplyPendingSubscription(ctx context.Context, id string) error 
 	if st == nil || st.pending == nil {
 		return fmt.Errorf("subscription %q has no pending update", id)
 	}
-	st.pending.force = true
-	if err := d.applyPendingLocked(ctx, id); err != nil {
+	if revision == "" || st.pending.revision != revision {
+		return fmt.Errorf("%w: refresh the panel and review the current pending list", ErrStaleRevision)
+	}
+	if err := d.applyPendingLocked(ctx, id, true); err != nil {
 		return err
 	}
 	if st.pending != nil {
@@ -359,7 +413,8 @@ func (d *Daemon) engineInputChangedLocked(next *model.Config) bool {
 }
 
 // applySubscriptionConfigLocked applies and saves a refreshed configuration.
-// gate, when set, is re-checked by the engine right before the core swap.
+// gate, when set, is re-checked by the engine after it pauses admission and
+// drains in-flight flows, right before the core swap.
 func (d *Daemon) applySubscriptionConfigLocked(ctx context.Context, cfg *model.Config, id, reason string, gate func() bool) error {
 	// Compile assumes Validate already ran; a feed can materialize members
 	// that are engine-valid but forbidden for the current routing targets,
@@ -368,7 +423,7 @@ func (d *Daemon) applySubscriptionConfigLocked(ctx context.Context, cfg *model.C
 		return fmt.Errorf("%w: %v", errInvalidRevision, err)
 	}
 	if _, err := compile.Compile(compile.Input{Config: cfg, RuleSetDir: d.opt.RuleSetDir}); err != nil {
-		return fmt.Errorf("%w: %v", errInvalidRevision, err)
+		return fmt.Errorf("%w: the refreshed server list does not compile", errInvalidRevision)
 	}
 	parent := d.runCtx
 	if parent == nil {
@@ -376,6 +431,18 @@ func (d *Daemon) applySubscriptionConfigLocked(ctx context.Context, cfg *model.C
 	}
 	actx, cancel := context.WithTimeout(parent, time.Minute)
 	defer cancel()
+	// Constructor-level validation against the active build: a lite core has
+	// no VMess constructor, and staging such a feed would otherwise fail at
+	// activation and jam every later download behind the rejected revision.
+	// Validate profiles only: the full compiled config references rule-set
+	// files that are not published until the apply below.
+	validationRaw, err := compile.ConnectionValidationConfig(cfg)
+	if err != nil {
+		return fmt.Errorf("%w: the refreshed server list does not compile", errInvalidRevision)
+	}
+	if err := engine.Validate(actx, validationRaw); err != nil {
+		return fmt.Errorf("%w: the core rejected the refreshed server list", errInvalidRevision)
+	}
 	if gate != nil {
 		actx = engine.WithRestartGate(actx, gate)
 	}
@@ -513,8 +580,9 @@ func connectionServerKey(cn model.Connection) string {
 }
 
 // pickSubscription chooses the active member. Manual mode honors the selected
-// server; auto mode keeps a healthy current member unless another is clearly
-// faster, and moves to the best responsive member once the current is down.
+// server and blocks when it is disabled; auto mode keeps a healthy current
+// member unless another is clearly faster, and moves to the best responsive
+// member once the current is down.
 func pickSubscription(sc compile.SubscriptionChain, cur string, hs map[string]*health, now time.Time, downAfter time.Duration) string {
 	if len(sc.Members) == 0 {
 		return ""
@@ -594,7 +662,9 @@ type SubscriptionInfo struct {
 	Pending       bool                   `json:"pending"`
 	PendingSince  time.Time              `json:"pending_since,omitempty"`
 	PendingReason string                 `json:"pending_reason,omitempty"`
-	NextCheck     time.Time              `json:"next_check,omitempty"`
+	// PendingRevision binds Apply-now to the exact staged list the panel shows.
+	PendingRevision string    `json:"pending_revision,omitempty"`
+	NextCheck       time.Time `json:"next_check,omitempty"`
 }
 
 // subscriptionInfoLocked snapshots feed state while d.mu is held.
@@ -612,6 +682,7 @@ func (d *Daemon) subscriptionInfoLocked() map[string]SubscriptionInfo {
 			info.LastCheck, info.LastUpdated, info.Error, info.Userinfo = st.lastCheck, st.lastUpdated, st.err, st.userinfo
 			if st.pending != nil {
 				info.Pending, info.PendingSince, info.PendingReason = true, st.pending.since, st.pending.reason
+				info.PendingRevision = st.pending.revision
 			}
 		}
 		if s := d.cfg.SubscriptionByID(sc.ID); s != nil && s.AutoUpdate && !s.Disabled {
@@ -632,5 +703,100 @@ func (d *Daemon) pruneSubsLocked() {
 		if d.cfg.SubscriptionByID(id) == nil {
 			delete(d.subs, id)
 		}
+	}
+}
+
+// syncSubGenerationsLocked invalidates staged work when a feed's URL or
+// enabled state changes, so a download started under the old source can never
+// stage or apply under the new one.
+func (d *Daemon) syncSubGenerationsLocked(prev, next *model.Config) {
+	if prev == nil {
+		return
+	}
+	for _, s := range next.Subscriptions {
+		st := d.subs[s.ID]
+		if st == nil {
+			continue
+		}
+		old := prev.SubscriptionByID(s.ID)
+		if old == nil || old.URL != s.URL || old.Disabled != s.Disabled {
+			st.generation++
+			st.pending = nil
+		}
+	}
+}
+
+// retryPersistLocked retries an applied-but-unsaved configuration without
+// another engine restart, so a transient YAML write failure cannot leave the
+// router running credentials a reload would lose.
+func (d *Daemon) retryPersistLocked() {
+	if d.unsaved == nil {
+		return
+	}
+	if d.unsaved != d.cfg {
+		// A rollback or a newer apply superseded the unsaved draft.
+		d.unsaved = nil
+		return
+	}
+	if err := d.persistConfig(d.unsaved, false); err != nil {
+		d.log.Debug("configuration still not saved", "err", err)
+		return
+	}
+	d.unsaved = nil
+	d.audit("system", "Configuration saved", "config", "ok", "deferred persistence succeeded")
+}
+
+// retireRemovedLocked drops tracker history and rule-set files for connection
+// IDs removed from the config once their last flow closes, so repeated
+// credential rotations do not grow router memory and disk without bound.
+func (d *Daemon) retireRemovedLocked() {
+	for tag := range d.retiredTags {
+		if !d.stats.Retire(tag) {
+			continue
+		}
+		delete(d.retiredTags, tag)
+		name := "clients-full-" + tag + ".json"
+		if err := os.Remove(filepath.Join(d.opt.RuleSetDir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			d.log.Warn("retired rule-set file not removed", "file", name, "err", err)
+		}
+	}
+}
+
+// trackRemovedConnectionsLocked records IDs dropped by a successful apply for
+// later retirement.
+func (d *Daemon) trackRemovedConnectionsLocked(prev, next *model.Config) {
+	if prev == nil {
+		return
+	}
+	kept := make(map[string]bool, len(next.Connections))
+	for _, cn := range next.Connections {
+		kept[cn.ID] = true
+	}
+	for _, cn := range prev.Connections {
+		if !kept[cn.ID] {
+			if d.retiredTags == nil {
+				d.retiredTags = map[string]bool{}
+			}
+			d.retiredTags[cn.ID] = true
+		}
+	}
+}
+
+// pruneClientClassFiles removes clients-full-*.json files the current compile
+// no longer references (retired members and deleted connections).
+func (d *Daemon) pruneClientClassFiles(ruleSets map[string][]byte) {
+	entries, err := os.ReadDir(d.opt.RuleSetDir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasPrefix(name, "clients-full-") || !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		if _, ok := ruleSets[name]; ok {
+			continue
+		}
+		os.Remove(filepath.Join(d.opt.RuleSetDir, name))
 	}
 }

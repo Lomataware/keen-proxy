@@ -56,6 +56,17 @@ func (c *Config) SubscriptionMembers(id string) []string {
 	return out
 }
 
+// FeedDisabled reports whether a subscription is switched off. Members of a
+// disabled feed are inactive even when their own disabled flag is clear: they
+// must not compile, probe, or carry traffic until the feed is enabled again.
+func (c *Config) FeedDisabled(subID string) bool {
+	if subID == "" {
+		return false
+	}
+	s := c.SubscriptionByID(subID)
+	return s != nil && s.Disabled
+}
+
 // ActiveSubscriptionMembers lists enabled member IDs. An empty result means
 // the subscription has no usable exit and must block, never fall through.
 func (c *Config) ActiveSubscriptionMembers(id string) []string {
@@ -126,6 +137,16 @@ func (c *Config) validateSubscriptions(add func(string, ...any), conns map[strin
 		}
 		if cn.Fallback != "" {
 			add("%s: subscription members cannot have a fallback; the subscription selects the exit", where)
+		}
+	}
+	// The compiler names each subscription selector subscription-<id>; a
+	// standalone connection with that exact ID would duplicate the engine tag.
+	for i, s := range c.Subscriptions {
+		generated := "subscription-" + s.ID
+		for _, cn := range c.Connections {
+			if cn.ID == generated {
+				add("subscriptions[%d] %q: selector tag %q collides with a connection id", i, s.ID, generated)
+			}
 		}
 	}
 	for i, cn := range c.Connections {

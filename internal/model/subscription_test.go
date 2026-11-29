@@ -143,3 +143,66 @@ func TestSubscriptionMembers(t *testing.T) {
 		t.Errorf("active members: %v", got)
 	}
 }
+
+// Policy and DNS must target the subscription, never a raw member: a member
+// reference bypasses the feed's enabled state and selection.
+func TestSubscriptionMemberTargetsRejected(t *testing.T) {
+	for name, mutate := range map[string]func(*Config){
+		"group target":  func(c *Config) { c.Groups = []Group{{Name: "G", Target: "feed-aaa", Entries: []string{"x.com"}}} },
+		"network target": func(c *Config) {
+			c.Networks = []Network{{Name: "N", CIDR: "192.168.7.0/24", Mode: ModeFull, Target: "feed-aaa"}}
+		},
+		"client target": func(c *Config) {
+			c.Clients = []Client{{Name: "C", MAC: "02:00:00:00:00:10", Mode: ModeFull, Target: "feed-aaa"}}
+		},
+		"dns connection": func(c *Config) {
+			c.DNS.Route = "connection"
+			c.DNS.Connection = "feed-aaa"
+			c.DNS.Upstreams = []string{"https://dns.example/dns-query"}
+			c.DNS.Bootstrap = map[string]string{"dns.example": "127.0.0.1"}
+		},
+	} {
+		c := subscriptionConfig()
+		mutate(c)
+		if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "target the subscription instead") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+func TestSubscriptionSelectorTagCollision(t *testing.T) {
+	c := subscriptionConfig()
+	c.Connections = append(c.Connections, Connection{ID: "subscription-feed", Type: ConnLink, Link: "trojan://pw@c.example:443#C"})
+	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "collides") {
+		t.Errorf("generated selector tag collision accepted: %v", err)
+	}
+}
+
+// A disabled manual selection stays a valid config; the compiler blocks the
+// route until the operator chooses another server.
+func TestSubscriptionDisabledManualSelectionValid(t *testing.T) {
+	c := subscriptionConfig()
+	c.Subscriptions[0].Mode = SubscriptionManual
+	c.Subscriptions[0].Selected = "feed-aaa"
+	c.Connections[0].Disabled = true
+	if err := c.Validate(); err != nil {
+		t.Fatalf("disabled manual selection must stay configurable: %v", err)
+	}
+	if got := c.ActiveSubscriptionMembers("feed"); len(got) != 1 || got[0] != "feed-bbb" {
+		t.Errorf("active members: %v", got)
+	}
+}
+
+func TestFeedDisabled(t *testing.T) {
+	c := subscriptionConfig()
+	if c.FeedDisabled("feed") || c.FeedDisabled("") {
+		t.Error("enabled feed reported disabled")
+	}
+	c.Subscriptions[0].Disabled = true
+	if !c.FeedDisabled("feed") {
+		t.Error("disabled feed not reported")
+	}
+	if got := c.ActiveChain("feed-aaa"); len(got) != 1 || got[0] != TargetBlock {
+		t.Errorf("member of a disabled feed must block: %v", got)
+	}
+}

@@ -11,7 +11,6 @@ import (
 	"github.com/sagernet/sing-box/adapter/service"
 	"github.com/sagernet/sing-box/include"
 	"github.com/sagernet/sing-box/protocol/direct"
-	"github.com/sagernet/sing-box/protocol/redirect"
 )
 
 // BuildVariant identifies the protocol registry compiled into this executable.
@@ -27,8 +26,7 @@ const BuildVariant = "full"
 // Inbounds are limited to interception and DNS; server protocols are unnecessary.
 func Context(ctx context.Context) context.Context {
 	in := inbound.NewRegistry()
-	redirect.RegisterRedirect(in)
-	redirect.RegisterTProxy(in)
+	registerGatedInbounds(in)
 	direct.RegisterInbound(in)
 
 	return box.Context(ctx, in,
